@@ -32,7 +32,7 @@ from types import SimpleNamespace
 
 import yaml
 
-VERSION = "1.0.0"
+VERSION = "0.2"
 
 _LOGGER = logging.getLogger(__name__)
 MAX_DEPTH = 80          # guards against cyclic YAML aliases / absurdly nested JSON
