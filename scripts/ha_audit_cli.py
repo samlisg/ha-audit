@@ -56,7 +56,7 @@ def main() -> int:
 
     token = os.environ.get("HA_TOKEN", "")
     if a.token_file:
-        token = Path(a.token_file).read_text().strip()
+        token = Path(a.token_file).read_text(encoding="utf-8").strip()
     states = None
     if token:
         try:
@@ -66,7 +66,7 @@ def main() -> int:
 
     prev = None
     if a.state_file and Path(a.state_file).exists():
-        prev = json.loads(Path(a.state_file).read_text()).get("ids")
+        prev = json.loads(Path(a.state_file).read_text(encoding="utf-8")).get("ids")
 
     report, ids = engine.run_audit(a.config, {
         "stale_days": a.stale_days, "unavail_days": a.unavail_days,
@@ -74,13 +74,16 @@ def main() -> int:
         "include_diagnostic": a.include_diagnostic}, states, prev)
 
     if a.state_file:
-        Path(a.state_file).write_text(json.dumps({"ids": ids}))
+        Path(a.state_file).write_text(json.dumps({"ids": ids}), encoding="utf-8")
     if a.json:
-        Path(a.json).write_text(json.dumps(report, indent=1, ensure_ascii=False))
+        Path(a.json).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     md = engine.render_markdown(report)
     if a.md:
         Path(a.md).write_text(md, encoding="utf-8")
     else:
+        # the report has emoji/Greek: never crash on a legacy (e.g. cp1252) console
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(md)
     s = report["summary"]
     print(f"AUDIT|total={s['total']}|new={s['new']}|" +

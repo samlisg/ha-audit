@@ -6,6 +6,17 @@
 const RED = new Set(["ghost", "disref", "reg", "yerr", "dev", "res"]);
 const OPEN_BY_DEFAULT = new Set(["ghost", "auto", "res", "reg", "dev"]);
 
+// Sections whose order is a ranking (kept as the engine sent it); newer reports also send `ranked`.
+const RANKED = new Set(["noisy"]);
+
+// Every list: new findings first, then alphabetically (inline markdown ignored, natural numbers).
+const COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+const plain = (t) => String(t).replace(/[`*]/g, "").trim();
+const byItem = (a, b) => (b.new - a.new) || COLLATOR.compare(plain(a.text), plain(b.text));
+// Groups: those holding new findings first, then alphabetically, the ungrouped ("other") last.
+const byGroup = ([ga, ia], [gb, ib]) =>
+  (ib.some((i) => i.new) - ia.some((i) => i.new)) || ((ga === "") - (gb === "")) || COLLATOR.compare(ga, gb);
+
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -264,9 +275,12 @@ class HaAuditPanel extends HTMLElement {
           groups.get(g).push(it);
         }
         const grouped = s.items.some((i) => i.group);
-        [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])).forEach(([g, items]) => {
-          if (grouped) body += `<div class="g">${esc(g || "other")} · ${items.length}</div>`;
-          body += "<ul>" + items.map((i) => `<li>${inline(i.text)}${i.new ? '<span class="new">NEW</span>' : ""}</li>`).join("") + "</ul>";
+        const ranked = s.ranked ?? RANKED.has(s.key);
+        [...groups.entries()].sort(byGroup).forEach(([g, items]) => {
+          const nNew = items.filter((i) => i.new).length;
+          if (grouped) body += `<div class="g">${esc(g || "other")} · ${items.length}${nNew ? ` <span class="new">${nNew} NEW</span>` : ""}</div>`;
+          const list = ranked ? items : [...items].sort(byItem);
+          body += "<ul>" + list.map((i) => `<li>${inline(i.text)}${i.new ? '<span class="new">NEW</span>' : ""}</li>`).join("") + "</ul>";
         });
         if (s.truncated) body += `<div class="more">…and ${s.truncated} more not shown</div>`;
       }
@@ -283,10 +297,17 @@ class HaAuditPanel extends HTMLElement {
     const q = this._query;
     this.shadowRoot.querySelectorAll("#list details").forEach((d) => {
       let any = false;
-      d.querySelectorAll("li").forEach((li) => {
-        const m = !q || li.textContent.toLowerCase().includes(q);
-        li.style.display = m ? "" : "none";
-        if (m) any = true;
+      d.querySelectorAll("ul").forEach((ul) => {
+        let shown = false;
+        ul.querySelectorAll("li").forEach((li) => {
+          const m = !q || li.textContent.toLowerCase().includes(q);
+          li.style.display = m ? "" : "none";
+          if (m) shown = true;
+        });
+        ul.style.display = shown ? "" : "none";
+        const head = ul.previousElementSibling;           // group header of this list, if grouped
+        if (head?.classList.contains("g")) head.style.display = shown ? "" : "none";
+        if (shown) any = true;
       });
       d.style.display = !q || any ? "" : "none";
       if (q && any) d.open = true;

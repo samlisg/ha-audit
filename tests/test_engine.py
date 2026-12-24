@@ -107,6 +107,43 @@ def test_new_diff(cfg):
     assert r2["summary"]["new"] == 0
 
 
+def test_items_new_first_then_alphabetical(cfg):
+    _, prev = engine.run_audit(cfg)
+    sec0 = next(s for s in engine.run_audit(cfg)[0]["sections"] if s["key"] == "ent")
+    assert len(sec0["items"]) >= 2
+    newest = max(sec0["items"], key=lambda i: engine._alpha(i["text"]))   # alphabetically last
+    r, _ = engine.run_audit(cfg, previous_ids=[p for p in prev if p != f"ent|{newest['id']}"])
+    for sec in r["sections"]:
+        if sec["ranked"]:
+            continue
+        keys = [(not i["new"], engine._alpha(i["text"])) for i in sec["items"]]
+        assert keys == sorted(keys), sec["key"]
+    items = next(s for s in r["sections"] if s["key"] == "ent")["items"]
+    assert items[0]["id"] == newest["id"] and items[0]["new"]
+
+
+def test_truncation_keeps_new_findings(cfg):
+    _, prev = engine.run_audit(cfg)
+    full = next(s for s in engine.run_audit(cfg)[0]["sections"] if s["key"] == "ent")["items"]
+    last = full[-1]["id"]
+    r, _ = engine.run_audit(cfg, options={"max_items": 1},
+                            previous_ids=[p for p in prev if p != f"ent|{last}"])
+    sec = next(s for s in r["sections"] if s["key"] == "ent")
+    assert [i["id"] for i in sec["items"]] == [last] and sec["truncated"] == len(full) - 1
+
+
+def test_markdown_groups_new_first():
+    rep = {"sections": [{"items": [{"text": "a", "group": "zeta", "new": True},
+                                   {"text": "b", "group": "alpha", "new": False},
+                                   {"text": "c", "group": "", "new": False}]}]}
+    sec = rep["sections"][0]
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for i in sec["items"]:
+        groups[i["group"]].append(i)
+    assert [g for g, _ in sorted(groups.items(), key=engine.group_key)] == ["zeta", "alpha", ""]
+
+
 def test_broken_yaml_reported_not_fatal(cfg):
     (cfg / "broken.yaml").write_text("foo: [unclosed\n  bar: {\n")
     report, _ = engine.run_audit(cfg)
@@ -219,7 +256,7 @@ def test_junk_live_states(cfg):
 
 def test_unicode_and_html_in_names(cfg):
     (cfg / "automations.yaml").write_text(
-        "- alias: 'Φως <img src=x onerror=alert(1)>'\n  trigger: []\n  action:\n    - entity_id: light.καλημέρα\n")
+        "- alias: 'Φως <img src=x onerror=alert(1)>'\n  trigger: []\n  action:\n    - entity_id: light.καλημέρα\n", encoding="utf-8")
     _run(cfg)
 
 

@@ -236,7 +236,7 @@ class Ctx:
         """Read a .storage JSON file; always returns a dict ({} if missing/invalid)."""
         p = self.storage / name
         try:
-            data = json.loads(p.read_text(errors="replace"))
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         except FileNotFoundError:
             return {}
         except Exception as ex:  # noqa: BLE001
@@ -248,7 +248,7 @@ class Ctx:
         try:
             if p.stat().st_size > 5_000_000:
                 return {}
-            return yaml.load(p.read_text(errors="replace"), Loader=_Loader) or {}
+            return yaml.load(p.read_text(encoding="utf-8", errors="replace"), Loader=_Loader) or {}
         except FileNotFoundError:
             return {}
         except Exception as ex:
@@ -562,6 +562,21 @@ def item(id_, text, group=None):
     return {"id": id_, "text": text, "group": group}
 
 
+# Sections whose order is meaningful (a ranking), so they are not re-sorted alphabetically.
+RANKED_SECTIONS = {"noisy"}
+_MD_RE = re.compile(r"[`*]")
+
+
+def _alpha(text):
+    """Alphabetical sort key for an item's text, ignoring the inline markdown."""
+    return _MD_RE.sub("", str(text)).strip().casefold()
+
+
+def order_items(items, is_new):
+    """New findings first, then everything else alphabetically."""
+    return sorted(items, key=lambda i: (not is_new(i), _alpha(i["text"]), str(i["id"])))
+
+
 # ══ Checks ═══════════════════════════════════════════════════════════════════
 
 def hacs_repos(ctx):
@@ -609,7 +624,7 @@ def plugin_elements(ctx, short):
         try:
             if f.stat().st_size > 10_000_000:
                 continue
-            t = f.read_text(errors="ignore")
+            t = f.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             continue
         out.update(JS_DEFINE_RE.findall(t))
@@ -906,9 +921,8 @@ def check_recorder(ctx, r):
         return noisy, stale, {"skipped": f"query failed/timed out ({ex.__class__.__name__})", **info}
     total = sum(n for _, n, _ in rows) or 1
     info["rows"] = total
-    for eid, n, _last in sorted(rows, key=lambda x: -x[1])[:a.top_noisy]:
-        if ctx.ig_entity(eid):
-            continue
+    ranked = [x for x in sorted(rows, key=lambda x: (-x[1], x[0])) if not ctx.ig_entity(x[0])]
+    for eid, n, _last in ranked[:a.top_noisy]:    # filter ignored first, so the list stays full
         noisy.append(item(eid, f"`{eid}` — {n:,} rows ({n / total * 100:.1f}% of states table)"))
     for eid, _n, last in sorted(rows, key=lambda x: x[0]):
         e = ctx.entities.get(eid)
@@ -1002,12 +1016,15 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None):
         its = found.get(k, [])
         if not counts_toward and not its:
             continue
+        is_new = (lambda i, k=k: counts_toward and f"{k}|{i['id']}" in new_ids)
+        if k not in RANKED_SECTIONS:
+            its = order_items(its, is_new)       # before truncation: new findings are never cut off
         sections.append({
             "key": k, "title": title, "counts": counts_toward, "empty": empty,
             "total": len(its), "truncated": max(0, len(its) - opts.max_items),
-            "new": sum(1 for i in its if counts_toward and f"{k}|{i['id']}" in new_ids),
-            "items": [{"id": i["id"], "text": i["text"], "group": i["group"],
-                       "new": counts_toward and f"{k}|{i['id']}" in new_ids}
+            "new": sum(1 for i in its if is_new(i)),
+            "ranked": k in RANKED_SECTIONS,
+            "items": [{"id": i["id"], "text": i["text"], "group": i["group"], "new": bool(is_new(i))}
                       for i in its[:opts.max_items]],
         })
 
@@ -1027,6 +1044,12 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None):
         "sections": sections,
     }
     return report, sorted(cur)
+
+
+def group_key(entry):
+    """Groups holding new findings first, then alphabetically; the ungrouped rest last."""
+    g, gi = entry
+    return (not any(i["new"] for i in gi), g == "", g.casefold())
 
 
 def render_markdown(report):
@@ -1055,7 +1078,7 @@ def render_markdown(report):
         groups = defaultdict(list)
         for i in sec["items"]:
             groups[i["group"] or ""].append(i)
-        for g, gi in sorted(groups.items(), key=lambda x: (-len(x[1]), x[0])):
+        for g, gi in sorted(groups.items(), key=group_key):
             if g:
                 L.append(f"**{g}** ({len(gi)})")
             L += [f"- {i['text']}{' 🆕' if i['new'] else ''}" for i in gi]

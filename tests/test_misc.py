@@ -16,7 +16,7 @@ COMP = ROOT / "custom_components" / "ha_audit"
 
 
 def run_cli(*args, cwd=None):
-    return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True, cwd=cwd, check=False)
+    return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True, encoding="utf-8", cwd=cwd, check=False)
 
 
 def test_cli_writes_reports_outside_www(tmp_path):
@@ -26,8 +26,8 @@ def test_cli_writes_reports_outside_www(tmp_path):
     p = run_cli("--config", str(tmp_path), "--no-db", "--md", str(out / "r.md"), "--json", str(out / "r.json"),
                 "--state-file", str(out / "s.json"))
     assert p.returncode == 0, p.stderr
-    assert "HA Audit Report" in (out / "r.md").read_text()
-    assert json.loads((out / "r.json").read_text())["summary"]["total"] > 0
+    assert "HA Audit Report" in (out / "r.md").read_text(encoding="utf-8")
+    assert json.loads((out / "r.json").read_text(encoding="utf-8"))["summary"]["total"] > 0
     assert "new=0" in run_cli("--config", str(tmp_path), "--no-db", "--state-file", str(out / "s.json")).stderr
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 def w(p: Path, text: str) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
+    p.write_text(text, encoding="utf-8")
 
 
 def build(root: Path, with_db: bool = False) -> Path:
