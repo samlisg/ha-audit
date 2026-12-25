@@ -63,7 +63,7 @@ def test_orphans_respect_area_targets_templates_and_diagnostic(cfg):
 def test_helpers_ghosts_disabled_refs(cfg):
     report, _ = engine.run_audit(cfg)
     assert ids(report, "help") == {"input_boolean.unused_ui", "input_boolean.yaml_flag"}
-    assert ids(report, "ghost") == {"light.missing_one"}
+    assert ids(report, "ghost") == {"light.missing_one", "script.missing_script"}   # action: script.x
     assert ids(report, "disref") == {"switch.disabled_sw"}
 
 
@@ -291,3 +291,95 @@ def test_recorder_wal_db_with_live_writer_and_odd_path(tmp_path):
 def test_version_is_single_sourced():
     manifest = json.loads((ENGINE.parent / "manifest.json").read_text())
     assert manifest["version"] == engine.VERSION
+
+
+def section(report, key):
+    return next((s for s in report["sections"] if s["key"] == key), None)
+
+
+def test_dashboard_links_to_missing_views(cfg):
+    report, _ = engine.run_audit(cfg)
+    # /lovelace/home exists, /config/... is not a dashboard → only the two broken ones
+    assert ids(report, "nav") == {"/lovelace/nope#x", "/dashboard-gone/a"}
+    by_id = {i["id"]: i for i in section(report, "nav")["items"]}
+    assert by_id["/lovelace/nope#x"]["link"] == "/lovelace"
+
+
+def test_old_syntax_only_for_legacy_automations(cfg):
+    report, _ = engine.run_audit(cfg)
+    dep = {i["id"]: i for i in section(report, "dep")["items"]}
+    assert set(dep) == {"automation:a1", "automation:a2"}           # a3 uses the new syntax
+    assert "`service:` → `action:` ×2" in dep["automation:a1"]["text"]
+    assert "`platform:` → `trigger:`" in dep["automation:a1"]["text"]
+    assert dep["automation:a1"]["link"] == "/config/automation/edit/a1"
+    assert not section(report, "dep")["counts"]                       # info only
+
+
+def test_old_syntax_ignores_data_and_blueprints():
+    doc = {"triggers": [{"trigger": "state"}],
+           "actions": [{"action": "notify.x", "data": {"service": "not-a-call"}}]}
+    assert not engine._old_syntax("automation", doc)
+    assert not engine._old_syntax("automation", {"use_blueprint": {"path": "x"}, "action": []})
+
+
+def test_unused_areas_floors_labels_zones(cfg):
+    report, _ = engine.run_audit(cfg)
+    assert ids(report, "unused") == {"area:garage", "floor:attic", "label:old_lbl", "zone:zone.work"}
+
+
+def test_recorder_exclude_snippet_only_for_unused(cfg):
+    report, _ = engine.run_audit(cfg)
+    noisy = section(report, "noisy")
+    assert noisy["snippet"].splitlines() == ["recorder:", "  exclude:", "    entities:", "      - sensor.temp_b"]
+    assert "exclude" not in report["meta"]["recorder"]
+    assert "```yaml" in engine.render_markdown(report)
+
+
+def test_items_carry_links(cfg):
+    report, _ = engine.run_audit(cfg)
+    links = {i["id"]: i["link"] for s in report["sections"] for i in s["items"]}
+    assert links["sensor.temp_b"] == "sensor.temp_b"                  # entity → more-info dialog
+    assert links["d3"] == "/config/devices/device/d3"
+    assert links["script.old_script"] == "/config/script/edit/old_script"
+    assert links["x/unused-card"] == "https://github.com/x/unused-card"
+
+
+def test_ignored_findings_move_and_stop_counting(cfg):
+    r1, prev = engine.run_audit(cfg)
+    total = r1["summary"]["total"]
+    r2, ids2 = engine.run_audit(cfg, previous_ids=prev, ignored=["ent|sensor.temp_b"])
+    assert "sensor.temp_b" not in ids(r2, "ent")
+    ign = section(r2, "ignored")["items"]
+    assert [i["id"] for i in ign] == ["ent|sensor.temp_b"] and ign[0]["sec"] == "ent"
+    assert r2["summary"]["total"] == total - 1
+    assert "ent|sensor.temp_b" in ids2                     # un-ignoring later won't mark it NEW
+
+
+def test_ignore_file_findings_patterns(cfg):
+    (cfg / "ha_audit_ignore.yaml").write_text("findings: ['unused|zone:*']\n", encoding="utf-8")
+    report, _ = engine.run_audit(cfg)
+    assert "zone:zone.work" not in ids(report, "unused")
+    assert "unused|zone:zone.work" in ids(report, "ignored")
+
+
+def test_set_ignored_round_trip(cfg):
+    report, prev = engine.run_audit(cfg)
+    before = json.loads(json.dumps(report))
+    new_before = report["summary"]["new"]
+    assert engine.set_ignored(report, "fe|x/unused-card", True)
+    assert section(report, "fe")["total"] == 0 and report["summary"]["counts"]["fe"] == 0
+    assert report["summary"]["total"] == before["summary"]["total"] - 1
+    assert report["summary"]["new"] == new_before - 1
+    assert "fe|x/unused-card" in ids(report, "ignored")
+    assert not engine.set_ignored(report, "fe|x/unused-card", True)          # already moved
+    assert engine.set_ignored(report, "fe|x/unused-card", False)
+    assert ids(report, "fe") == {"x/unused-card"} and not ids(report, "ignored")
+    assert report["summary"]["total"] == before["summary"]["total"]
+    assert not engine.set_ignored(report, "bogus|x", True)
+
+
+def test_set_ignored_restores_hidden_section_in_order(cfg):
+    report, _ = engine.run_audit(cfg, ignored=["fe|x/unused-card"])
+    report["sections"] = [s for s in report["sections"] if s["key"] != "fe"]   # as if it had been empty
+    assert engine.set_ignored(report, "fe|x/unused-card", False)
+    assert report["sections"][0]["key"] == "fe" and ids(report, "fe") == {"x/unused-card"}

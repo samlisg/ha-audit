@@ -226,3 +226,38 @@ async def test_completed_event_is_fired_for_every_run(hass, setup):
         await hass.services.async_call(DOMAIN, "run", blocking=True)
     await hass.async_block_till_done()
     assert len(events) == 3
+
+
+async def test_websocket_ignore_hides_persists_and_restores(hass, hass_ws_client, hass_read_only_access_token, setup):
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "ha_audit/run"})
+    total = (await ws.receive_json())["result"]["report"]["summary"]["total"]
+
+    await ws.send_json({"id": 2, "type": "ha_audit/ignore", "finding": "fe|x/unused-card"})
+    res = await ws.receive_json()
+    assert res["success"]
+    rep = res["result"]["report"]
+    assert rep["summary"]["total"] == total - 1
+    assert int(hass.states.get("sensor.ha_audit_findings").state) == total - 1     # sensors follow
+    assert setup.runtime_data.ignored == ["fe|x/unused-card"]
+
+    # a new run keeps it hidden, a reload keeps the list
+    await ws.send_json({"id": 3, "type": "ha_audit/run"})
+    rep = (await ws.receive_json())["result"]["report"]
+    assert not next(s for s in rep["sections"] if s["key"] == "fe")["items"]
+    await hass.config_entries.async_reload(setup.entry_id)
+    await hass.async_block_till_done()
+    assert setup.runtime_data.ignored == ["fe|x/unused-card"]
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 4, "type": "ha_audit/ignore", "finding": "fe|x/unused-card", "ignore": False})
+    rep = (await ws.receive_json())["result"]["report"]
+    assert rep["summary"]["total"] == total and not setup.runtime_data.ignored
+
+    await ws.send_json({"id": 5, "type": "ha_audit/ignore", "finding": "nope|x"})
+    assert not (await ws.receive_json())["success"]                                 # validated
+
+    user = await hass_ws_client(hass, hass_read_only_access_token)
+    await user.send_json({"id": 1, "type": "ha_audit/ignore", "finding": "fe|x/unused-card"})
+    res = await user.receive_json()
+    assert not res["success"] and res["error"]["code"] == "unauthorized"

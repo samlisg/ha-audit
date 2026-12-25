@@ -25,6 +25,14 @@
 
 ## 3. Χρήση
 * Τα πλακίδια πάνω είναι κατηγορίες· πάτημα ανοίγει τη λίστα. Το πεδίο φίλτρου ψάχνει σε όλα.
+* Σε κάθε λίστα τα νέα ευρήματα είναι πρώτα και τα υπόλοιπα αλφαβητικά.
+* Πάτημα σε ένα εύρημα το ανοίγει: το παράθυρο του entity, τον editor του automation/script/scene,
+  τη συσκευή, το integration ή το GitHub του HACS repo.
+* **✨ Only new**: δείχνει μόνο ό,τι εμφανίστηκε από την προηγούμενη φορά.
+* **🙈**: κρύβει ένα εύρημα που έλεγξες και θες να το κρατήσεις. Πάει στο *Ignored by you*,
+  απ' όπου το **↩ Restore** το επαναφέρει. Δεν αλλάζει τίποτα στο config σου.
+* Στο *Recorder — noisiest entities* υπάρχει έτοιμο `recorder: exclude:` για όσα δεν χρησιμοποιεί κανείς
+  (κουμπί **Copy**). Έλεγξέ το πριν το βάλεις στο `configuration.yaml`.
 * Κόκκινο = πιθανώς σπασμένο (αναφορές σε entities που δεν υπάρχουν, νεκρά devices…),
   πορτοκαλί = για έλεγχο/καθάρισμα. Το **NEW** δείχνει ό,τι εμφανίστηκε από την προηγούμενη φορά.
 * Sensors: `sensor.ha_audit_findings`, `sensor.ha_audit_new_findings`, `sensor.ha_audit_last_run`.
@@ -33,11 +41,14 @@
 Push στο κινητό μόνο όταν υπάρχουν νέα ευρήματα: δες το automation στο README.
 
 ## 4. False positives
-Φτιάξε `/config/ha_audit_ignore.yaml` (δες README). Παράδειγμα:
+Το πιο γρήγορο είναι το κουμπί **🙈** δίπλα σε κάθε εύρημα. Για κανόνες που πιάνουν πολλά,
+φτιάξε `/config/ha_audit_ignore.yaml` (δες README). Παράδειγμα:
 ```yaml
 entities: [sensor.node_red_*]
 platforms: [zha]
 hacs: ["*card-mod*"]
+zones: [Work]
+findings: ["dep|*"]        # π.χ. κρύψε όλα τα «Old automation/script syntax»
 ```
 
 ## 5. Αντιμετώπιση προβλημάτων

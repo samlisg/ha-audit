@@ -45,6 +45,7 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR]
 
 _PANEL_JS = Path(__file__).parent / "frontend" / "ha-audit-panel.js"
+MAX_IGNORED = 5000
 
 
 def _file_hash(path: Path) -> str:
@@ -62,6 +63,7 @@ class AuditRuntime:
         self.entry = entry
         self.report: dict[str, Any] | None = None
         self.ids: list[str] = []
+        self.ignored: list[str] = []         # finding ids the user hid with the panel's 🙈 button
         self.panel_path: str | None = None   # only set when WE registered the panel
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._lock = asyncio.Lock()
@@ -79,6 +81,7 @@ class AuditRuntime:
         if isinstance(data, dict):
             self.report = data.get("report")
             self.ids = data.get("ids") or []
+            self.ignored = [i for i in (data.get("ignored") or []) if isinstance(i, str)]
 
     def last_run(self) -> datetime | None:
         if not self.report:
@@ -124,12 +127,12 @@ class AuditRuntime:
             try:
                 report, ids = await self.hass.async_add_executor_job(
                     partial(engine.run_audit, self.hass.config.config_dir,
-                            engine_opts, states, self.ids or None))
+                            engine_opts, states, self.ids or None, list(self.ignored)))
             except Exception as err:  # noqa: BLE001
                 _LOGGER.exception("HA Audit failed")
                 raise HomeAssistantError(f"HA Audit failed: {err}") from err
             self.report, self.ids = report, ids
-            await self._store.async_save({"report": report, "ids": ids})
+            await self._async_save()
             summary = report["summary"]
             async_dispatcher_send(self.hass, SIGNAL_UPDATED)
             self.hass.bus.async_fire(EVENT_COMPLETED, {
@@ -144,6 +147,25 @@ class AuditRuntime:
                 )
             return report
 
+    async def _async_save(self) -> None:
+        await self._store.async_save({"report": self.report, "ids": self.ids, "ignored": self.ignored})
+
+    async def async_set_ignored(self, finding: str, ignore: bool) -> dict[str, Any] | None:
+        """Hide / un-hide one finding. Only HA Audit's own storage changes — never your config."""
+        if self.running:
+            raise HomeAssistantError("An audit is running; try again when it has finished")
+        if ignore and finding not in self.ignored:
+            if len(self.ignored) >= MAX_IGNORED:
+                raise HomeAssistantError(f"At most {MAX_IGNORED} findings can be ignored")
+            self.ignored.append(finding)
+        elif not ignore and finding in self.ignored:
+            self.ignored.remove(finding)
+        if self.report:
+            engine.set_ignored(self.report, finding, ignore)
+        await self._async_save()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATED)      # sensors follow the new counts
+        return self.report
+
 
 # ── setup ────────────────────────────────────────────────────────────────────
 
@@ -151,6 +173,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data.setdefault(DOMAIN, {})
     websocket_api.async_register_command(hass, ws_report)
     websocket_api.async_register_command(hass, ws_run)
+    websocket_api.async_register_command(hass, ws_ignore)
 
     async def _svc_run(call: ServiceCall) -> None:
         await _runtime(hass).async_run()
@@ -268,3 +291,30 @@ async def ws_run(hass: HomeAssistant, connection: websocket_api.ActiveConnection
         connection.send_error(msg["id"], "run_failed", str(err))
         return
     connection.send_result(msg["id"], {"report": report, "running": False})
+
+
+def _finding_id(value: Any) -> str:
+    """'<section>|<id>' of a section that can be ignored."""
+    value = vol.All(str, vol.Length(min=3, max=512))(value)
+    key, sep, rest = value.partition("|")
+    if not sep or not rest or key not in engine.SEC_META or key == "ignored":
+        raise vol.Invalid("not a finding id")
+    return value
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/ignore",
+    vol.Required("finding"): _finding_id,
+    vol.Optional("ignore", default=True): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_ignore(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                    msg: dict[str, Any]) -> None:
+    try:
+        rt = _runtime(hass)
+        report = await rt.async_set_ignored(msg["finding"], msg["ignore"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "ignore_failed", str(err))
+        return
+    connection.send_result(msg["id"], {"report": report, "running": rt.running})

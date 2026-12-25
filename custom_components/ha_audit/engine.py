@@ -11,10 +11,13 @@ What it checks
               leftover custom_components, unused blueprints
   Entities    orphaned entities, unused helpers, references to missing / disabled
               entities, registry leftovers, duplicates (_2), unavailable entities
+  Dashboards  navigation_path links to missing views / dashboards
   Automations disabled / broken / never-triggered / stale automations, duplicate
-              aliases, unreferenced scripts & scenes
-  Devices     empty config entries, dead devices, devices without area
-  Recorder    DB size, noisiest entities, silent entities (read-only SQLite)
+              aliases, unreferenced scripts & scenes, old (still working) syntax
+  Devices     empty config entries, dead devices, devices without area, unused
+              areas / floors / labels / zones
+  Recorder    DB size, noisiest entities (+ recorder exclude suggestion), silent
+              entities (read-only SQLite)
 """
 from __future__ import annotations
 
@@ -32,7 +35,7 @@ from types import SimpleNamespace
 
 import yaml
 
-VERSION = "0.2"
+VERSION = "0.2.1"
 
 _LOGGER = logging.getLogger(__name__)
 MAX_DEPTH = 80          # guards against cyclic YAML aliases / absurdly nested JSON
@@ -312,6 +315,9 @@ class Refs:
         self.yaml_domains = set()             # keys / platforms seen in config YAML
         self.res_urls = set()
         self.auto_items = []                  # (alias, id) for automations
+        self.auto_docs = []                   # (kind, name, doc, key) automations/scripts, for syntax checks
+        self.nav = []                         # (label, navigation_path) found in dashboards/cards
+        self.dash_views = {}                  # dashboard url_path → set of view paths/indexes (None = unknown)
         self.db_url = ""
         self.docs = 0
 
@@ -364,6 +370,12 @@ def scan_doc(label, obj, refs, kd, parent=None, _depth=0):
                 refs.custom_types[v[7:]].add(label)
             elif k == "use_blueprint" and isinstance(v, dict) and v.get("path"):
                 refs.blueprints.add(str(v["path"]).replace("\\", "/"))
+            elif k == "navigation_path" and isinstance(v, str) and "{{" not in v:
+                refs.nav.append((label, v.strip()))
+            elif k in ("service", "action") and isinstance(v, str):
+                m = FULL_ENTITY_RE.match(v.strip())     # `action: script.foo` calls the script directly
+                if m and m.group(1) == "script" and m.group(2) not in SERVICE_NAMES:
+                    refs.strict[v.strip()].add(label)
             scan_doc(label, v, refs, kd, k, _depth + 1)
     elif isinstance(obj, list):
         for i in obj:
@@ -413,6 +425,9 @@ def yaml_defs(obj, refs, _depth=0):
                             if isinstance(sv, dict):
                                 for key in sv:
                                     refs.yaml_defined.add(f"{k}.{key}")
+            if k == "lovelace" and isinstance(v, dict) and isinstance(v.get("dashboards"), dict):
+                for url_path in v["dashboards"]:
+                    refs.dash_views.setdefault(str(url_path), None)     # views unknown → not checked
             if k == "recorder" and isinstance(v, dict) and isinstance(v.get("db_url"), str):
                 refs.db_url = v["db_url"]
             yaml_defs(v, refs, _depth + 1)
@@ -437,13 +452,17 @@ def collect_refs(ctx: Ctx) -> Refs:
         if kind == "script" and isinstance(obj, dict):
             for key, v in obj.items():
                 r.yaml_defined.add(f"script.{key}")
-                scan_doc(f"script: {v.get('alias', key) if isinstance(v, dict) else key}", v, r, kd)
+                name = v.get("alias", key) if isinstance(v, dict) else key
+                if isinstance(v, dict):
+                    r.auto_docs.append(("script", str(name), v, str(key)))
+                scan_doc(f"script: {name}", v, r, kd)
         elif isinstance(obj, list):
             for i, v in enumerate(obj):
                 if isinstance(v, dict):
                     name = v.get("alias") or v.get("name") or v.get("id") or f"#{i + 1}"
                     if kind == "automation":
                         r.auto_items.append((str(v.get("alias", "")), str(v.get("id", "")), str(rel)))
+                        r.auto_docs.append(("automation", str(name), v, str(v.get("id") or "")))
                     scan_doc(f"{kind}: {name}", v, r, kd)
         elif isinstance(obj, dict):
             scan_doc(f"{kind}: {rel}", obj, r, kd)
@@ -468,6 +487,8 @@ def collect_refs(ctx: Ctx) -> Refs:
                 scan_items(kind, obj, rel)
             elif name.startswith("ui-lovelace") or name == "lovelace.yaml" or parts[0] == "dashboards":
                 scan_doc(f"dashboard: {rel}", obj, r, kd)
+                if top and name.startswith("ui-lovelace"):
+                    r.dash_views.setdefault("lovelace", _view_keys(obj))
             else:
                 scan_doc(f"config: {rel}", obj, r, kd)
                 yaml_defs(obj, r)
@@ -484,8 +505,15 @@ def collect_refs(ctx: Ctx) -> Refs:
                 continue
             did = p.name.split(".", 1)[1] if "." in p.name else None
             title = dash_meta.get(did, {}).get("title", did) if did else "Overview (default)"
-            scan_doc(f"dashboard: {title}", dget(ctx.jload(p.name), "data", default={}), r, kd)
+            data = dget(ctx.jload(p.name), "data", default={})
+            scan_doc(f"dashboard: {title}", data, r, kd)
             r.docs += 1
+            url_path = dash_meta.get(did, {}).get("url_path") if did else "lovelace"
+            if url_path:
+                r.dash_views[str(url_path)] = _view_keys(dget(data, "config", default={}))
+    for meta in dash_meta.values():      # dashboards without a saved config (auto-generated)
+        if meta.get("url_path"):
+            r.dash_views.setdefault(str(meta["url_path"]), None)
 
     # UI helpers / integration options (template, group, threshold, utility_meter, ...)
     for e in ctx.entries.values():
@@ -501,6 +529,19 @@ def collect_refs(ctx: Ctx) -> Refs:
         if any(isinstance(v, dict) and v.get("should_expose") for v in ass.values()):
             r.loose[eid].add("voice assistant exposure")
     return r
+
+
+def _view_keys(config):
+    """Paths and indexes of a dashboard's views; None when they can't be known (strategy/missing)."""
+    views = config.get("views") if isinstance(config, dict) else None
+    if not isinstance(views, list) or not views:
+        return None
+    keys = set()
+    for i, v in enumerate(views):
+        keys.add(str(i))
+        if isinstance(v, dict) and v.get("path") not in (None, ""):
+            keys.add(str(v["path"]))
+    return keys
 
 
 def compute_used(ctx: Ctx, r: Refs):
@@ -541,6 +582,7 @@ SECTIONS = [
     ("help", "🧮 Unused helpers (input_*, timer, counter, schedule)", True, "All helpers are used."),
     ("ghost", "🕳️ References to missing entities (broken automations/cards)", True,
      "No references to missing entities."),
+    ("nav", "🧭 Dashboard links to missing views", True, "All dashboard links lead somewhere."),
     ("disref", "🚫 References to DISABLED entities", True, "None."),
     ("reg", "🧹 Registry leftovers (removed integration / orphaned)", True, "None."),
     ("dup", "👯 Likely duplicate entities (_2, _3 …)", True, "None."),
@@ -549,17 +591,27 @@ SECTIONS = [
     ("scr", "📜 Unreferenced scripts & scenes", True, "None."),
     ("ce", "🔧 Config entries without any entity/device", True, "None."),
     ("dev", "🖥️ Dead / orphaned devices", True, "None."),
+    ("unused", "🏷️ Unused areas, floors, labels & zones", True, "Everything is in use."),
     ("yerr", "⚠️ Files that failed to parse", True, "All files parsed."),
+    ("dep", "🕰️ Old automation/script syntax (still works, info)", False,
+     "Everything uses the current syntax."),
     ("ceoff", "⏸️ Disabled config entries (info)", False, "None."),
     ("noarea", "📍 Devices without area (info)", False, "All devices have an area."),
     ("noisy", "📊 Recorder — noisiest entities (info)", False, "Recorder check skipped/unavailable."),
     ("stale", "⌛ Recorder — entities silent for a long time (info)", False, "None."),
+    ("ignored", "🙈 Ignored by you (info)", False, "Nothing ignored."),
 ]
 SEC_META = {k: (t, c, e) for k, t, c, e in SECTIONS}
 
 
-def item(id_, text, group=None):
-    return {"id": id_, "text": text, "group": group}
+def item(id_, text, group=None, link=None):
+    """One finding. `link`: an entity id (opens its dialog), an HA path (/config/…) or an https URL."""
+    return {"id": id_, "text": text, "group": group, "link": link}
+
+
+def section_label(title):
+    """'👻 Orphaned entities (not in …)' → 'Orphaned entities'."""
+    return re.sub(r"\s*\(.*?\)\s*$", "", title.split(" ", 1)[-1])
 
 
 # Sections whose order is meaningful (a ranking), so they are not re-sorted alphabetically.
@@ -667,7 +719,7 @@ def check_hacs(ctx, r):
         if not used:
             detail = (f"{len(elems)} element(s): {short_list(elems, 3)}" if elems
                       else ("files found, no elements detected" if found_dir else "files not found in www/community"))
-            out["fe"].append(item(p.repo, f"`{p.repo}` → card **{p.name}** — {detail}"))
+            out["fe"].append(item(p.repo, f"`{p.repo}` → card **{p.name}** — {detail}", link=f"https://github.com/{p.repo}" if "/" in p.repo else None))
 
     # integrations
     for p in integrations:
@@ -676,12 +728,13 @@ def check_hacs(ctx, r):
         d = p.domain
         if d in ctx.ce_domains or d in ctx.platforms or d in r.yaml_domains:
             continue
-        out["int"].append(item(p.repo, f"`{p.repo}` → domain **{d}** — no config entry, entities or YAML"))
+        out["int"].append(item(p.repo, f"`{p.repo}` → domain **{d}** — no config entry, entities or YAML",
+                                  link=f"https://github.com/{p.repo}" if "/" in p.repo else None))
 
     # archived
     for p in plugins + integrations:
         if p.archived and not ctx._match("hacs", p.repo, p.name):
-            out["arch"].append(item(p.repo, f"`{p.repo}` — archived on GitHub (no more updates)"))
+            out["arch"].append(item(p.repo, f"`{p.repo}` — archived on GitHub (no more updates)", link=f"https://github.com/{p.repo}" if "/" in p.repo else None))
 
     # resources
     urls = []
@@ -694,11 +747,13 @@ def check_hacs(ctx, r):
         elif u.startswith("/local/"):
             pth = ctx.config / "www" / u[len("/local/"):]
         if pth is not None and not pth.exists():
-            out["res"].append(item(f"missing:{u}", f"Resource `{u}` — file missing (404 in browser)"))
+            out["res"].append(item(f"missing:{u}", f"Resource `{u}` — file missing (404 in browser)",
+                                   link="/config/lovelace/resources"))
     seen = Counter(urls)
     for u, n in seen.items():
         if n > 1:
-            out["res"].append(item(f"dup:{u}", f"Resource `{u}` registered {n}× (duplicate)"))
+            out["res"].append(item(f"dup:{u}", f"Resource `{u}` registered {n}× (duplicate)",
+                                   link="/config/lovelace/resources"))
     all_urls = set(urls) | r.res_urls
     if all_urls:
         for p in plugins:
@@ -708,7 +763,8 @@ def check_hacs(ctx, r):
             if (ctx.config / "www" / "community" / p.short).is_dir() and \
                     not any(needle in u.lower() for u in all_urls):
                 out["res"].append(item(f"unreg:{p.repo}",
-                                       f"`{p.repo}` is installed but not registered as dashboard resource (not loaded)"))
+                                       f"`{p.repo}` is installed but not registered as dashboard resource (not loaded)",
+                                       link="/config/lovelace/resources"))
 
     # leftover custom_components
     cc = ctx.config / "custom_components"
@@ -737,7 +793,8 @@ def check_blueprints(ctx, r):
         for f in sorted(kb.rglob("*.y*ml")):
             rel = f.relative_to(kb).as_posix()
             if rel not in r.blueprints:
-                res.append(item(f"{kind}/{rel}", f"`{kind}/{rel}` — no automation/script uses it"))
+                res.append(item(f"{kind}/{rel}", f"`{kind}/{rel}` — no automation/script uses it",
+                                link="/config/blueprint/dashboard"))
     return res
 
 
@@ -760,7 +817,7 @@ def check_entities(ctx, r, used):
         if e.get("hidden_by"):
             tags.append("hidden")
         plat = e.get("platform", "?")
-        out["ent"].append(item(eid, f"`{eid}`" + (f" *({', '.join(tags)})*" if tags else ""), group=plat))
+        out["ent"].append(item(eid, f"`{eid}`" + (f" *({', '.join(tags)})*" if tags else ""), group=plat, link=eid))
 
     # unused helpers
     helpers = {i for i in ctx.entities if i.split(".")[0] in HELPER_DOMAINS}
@@ -768,7 +825,7 @@ def check_entities(ctx, r, used):
     for eid in sorted(helpers):
         if eid not in used and not ctx.ig_entity(eid):
             src = "YAML" if eid not in ctx.entities else "UI"
-            out["help"].append(item(eid, f"`{eid}` — {src} helper, never referenced"))
+            out["help"].append(item(eid, f"`{eid}` — {src} helper, never referenced", link=eid))
 
     # references to missing / disabled entities
     known = set(ctx.entities) | set(ctx.states) | r.yaml_defined | ALWAYS_KNOWN
@@ -778,7 +835,7 @@ def check_entities(ctx, r, used):
             continue
         where = short_list(srcs, 3)
         if eid in ctx.entities and ctx.entities[eid].get("disabled_by"):
-            out["disref"].append(item(eid, f"`{eid}` is disabled — used in: {where}"))
+            out["disref"].append(item(eid, f"`{eid}` is disabled — used in: {where}", link=eid))
         elif eid not in known and dom not in SOFT_DOMAINS:
             out["ghost"].append(item(eid, f"`{eid}` — used in: {where}"))
 
@@ -788,9 +845,11 @@ def check_entities(ctx, r, used):
             continue
         ceid = e.get("config_entry_id")
         if e.get("orphaned_timestamp"):
-            out["reg"].append(item(eid, f"`{eid}` — orphaned (integration removed), platform `{e.get('platform')}`"))
+            out["reg"].append(item(eid, f"`{eid}` — orphaned (integration removed), platform `{e.get('platform')}`",
+                                   link=eid))
         elif ceid and ceid not in ctx.entries:
-            out["reg"].append(item(eid, f"`{eid}` — config entry no longer exists, platform `{e.get('platform')}`"))
+            out["reg"].append(item(eid, f"`{eid}` — config entry no longer exists, platform `{e.get('platform')}`",
+                                   link=eid))
 
     # duplicates
     for eid, e in sorted(ctx.entities.items()):
@@ -799,7 +858,8 @@ def check_entities(ctx, r, used):
                 and not ctx.ig_entity(eid) and eid.split(".")[0] not in SKIP_DOMAINS:
             base = ctx.entities[m.group(1)]
             if not base.get("disabled_by") and base.get("platform") == e.get("platform"):
-                out["dup"].append(item(eid, f"`{eid}` duplicates `{m.group(1)}` (platform `{e.get('platform')}`)"))
+                out["dup"].append(item(eid, f"`{eid}` duplicates `{m.group(1)}` (platform `{e.get('platform')}`)",
+                                   link=eid))
 
     # unavailable
     thr = a.unavail_days
@@ -816,8 +876,18 @@ def check_entities(ctx, r, used):
         attrs = s.get("attributes") or {}
         tag = " — restored (integration not loaded)" if attrs.get("restored") else ""
         out["unavail"].append(item(eid, f"`{eid}` — unavailable for {fmt_age(d) if d is not None else 'an unknown time'}{tag}",
-                                   group=meta.get("platform", "yaml/other")))
+                                   group=meta.get("platform", "yaml/other"), link=eid))
     return out, stats
+
+
+def _editor_link(eid, attrs):
+    """Automations/scenes open by their `id` attribute, scripts by object id; else the entity dialog."""
+    dom, obj = eid.split(".", 1)
+    if dom == "script":
+        return f"/config/script/edit/{obj}"
+    if dom in ("automation", "scene") and attrs.get("id"):
+        return f"/config/{dom}/edit/{attrs['id']}"
+    return eid
 
 
 def check_automations(ctx, r, used):
@@ -830,28 +900,30 @@ def check_automations(ctx, r, used):
         attrs = s.get("attributes") or {}
         name = attrs.get("friendly_name", eid)
         lt = parse_ts(attrs.get("last_triggered"))
+        link = _editor_link(eid, attrs)
         if dom == "automation":
             st = s.get("state")
             if st == "unavailable":
-                auto.append(item(f"broken:{eid}", f"🔴 `{eid}` — **{name}**: unavailable (broken config / missing device)"))
+                auto.append(item(f"broken:{eid}", f"🔴 `{eid}` — **{name}**: unavailable (broken config / missing device)", link=link))
             elif st == "off":
-                auto.append(item(f"off:{eid}", f"⏸️ `{eid}` — **{name}**: disabled"))
+                auto.append(item(f"off:{eid}", f"⏸️ `{eid}` — **{name}**: disabled", link=link))
             elif lt is None:
-                auto.append(item(f"never:{eid}", f"💤 `{eid}` — **{name}**: never triggered"))
+                auto.append(item(f"never:{eid}", f"💤 `{eid}` — **{name}**: never triggered", link=link))
             elif age_days(lt, ctx.now) > stale:
-                auto.append(item(f"stale:{eid}", f"💤 `{eid}` — **{name}**: last triggered {fmt_age(age_days(lt, ctx.now))} ago"))
+                auto.append(item(f"stale:{eid}", f"💤 `{eid}` — **{name}**: last triggered {fmt_age(age_days(lt, ctx.now))} ago", link=link))
         elif dom == "script" and eid not in used:
             if lt is None or age_days(lt, ctx.now) > stale:
-                scr.append(item(eid, f"`{eid}` — **{name}**: never referenced, last run {fmt_age(age_days(lt, ctx.now)) if lt else 'never'}"))
+                scr.append(item(eid, f"`{eid}` — **{name}**: never referenced, last run {fmt_age(age_days(lt, ctx.now)) if lt else 'never'}", link=link))
         elif dom == "scene" and eid not in used:
             lt2 = parse_ts(s.get("state"))
             if lt2 is None or age_days(lt2, ctx.now) > stale:
-                scr.append(item(eid, f"`{eid}` — **{name}**: never referenced, last activated {fmt_age(age_days(lt2, ctx.now)) if lt2 else 'never'}"))
+                scr.append(item(eid, f"`{eid}` — **{name}**: never referenced, last activated {fmt_age(age_days(lt2, ctx.now)) if lt2 else 'never'}", link=link))
     # duplicate aliases (automations.yaml)
     c = Counter(a for a, _, _ in r.auto_items if a)
     for alias, n in c.items():
         if n > 1:
-            auto.append(item(f"dupalias:{alias}", f"🔁 alias **{alias}** used by {n} automations"))
+            auto.append(item(f"dupalias:{alias}", f"🔁 alias **{alias}** used by {n} automations",
+                              link="/config/automation/dashboard"))
     return auto, scr
 
 
@@ -859,17 +931,18 @@ def check_devices(ctx):
     ce, dev, noarea, ceoff = [], [], [], []
     for eid, e in sorted(ctx.entries.items()):
         title = f"{e.get('title') or e.get('domain')} ({e.get('domain')})"
+        link = f"/config/integrations/integration/{e.get('domain')}" if e.get("domain") else None
         if ctx._match("config_entries", e.get("title"), e.get("domain")):
             continue
         if e.get("disabled_by"):
-            ceoff.append(item(eid, f"{title} — disabled by `{e['disabled_by']}`"))
+            ceoff.append(item(eid, f"{title} — disabled by `{e['disabled_by']}`", link=link))
             continue
         if e.get("domain") in EMPTY_OK:
             continue
         n_e = len(ctx.ents_by_entry.get(eid, []))
         n_d = sum(1 for d in ctx.devices.values() if eid in (d.get("config_entries") or []))
         if n_e == 0 and n_d == 0:
-            ce.append(item(eid, f"{title} — 0 entities, 0 devices"))
+            ce.append(item(eid, f"{title} — 0 entities, 0 devices", link=link))
     via = {d.get("via_device_id") for d in ctx.devices.values() if d.get("via_device_id")}
     for did, d in sorted(ctx.devices.items(), key=lambda x: str(x[1].get("name"))):
         name = d.get("name_by_user") or d.get("name") or did[:8]
@@ -877,16 +950,17 @@ def check_devices(ctx):
             continue
         ents = ctx.ents_by_device.get(did, [])
         entries = d.get("config_entries") or []
+        dl = f"/config/devices/device/{did}"
         if entries and not any(x in ctx.entries for x in entries):
-            dev.append(item(did, f"**{name}** — its integration/config entry was removed"))
+            dev.append(item(did, f"**{name}** — its integration/config entry was removed", link=dl))
         elif not ents and did not in via and d.get("entry_type") != "service":
-            dev.append(item(did, f"**{name}** — device with no entities"))
+            dev.append(item(did, f"**{name}** — device with no entities", link=dl))
         elif ents and not d.get("area_id") and d.get("entry_type") != "service":
-            noarea.append(item(did, f"**{name}**"))
+            noarea.append(item(did, f"**{name}**", link=dl))
     return ce, dev, noarea, ceoff
 
 
-def check_recorder(ctx, r):
+def check_recorder(ctx, r, used=frozenset()):
     noisy, stale, info = [], [], {}
     a = ctx.args
     if a.no_db:
@@ -922,8 +996,15 @@ def check_recorder(ctx, r):
     total = sum(n for _, n, _ in rows) or 1
     info["rows"] = total
     ranked = [x for x in sorted(rows, key=lambda x: (-x[1], x[0])) if not ctx.ig_entity(x[0])]
+    exclude = []
     for eid, n, _last in ranked[:a.top_noisy]:    # filter ignored first, so the list stays full
-        noisy.append(item(eid, f"`{eid}` — {n:,} rows ({n / total * 100:.1f}% of states table)"))
+        candidate = eid not in used and n / total >= EXCLUDE_MIN_SHARE
+        if candidate:
+            exclude.append(eid)
+        noisy.append(item(eid, f"`{eid}` — {n:,} rows ({n / total * 100:.1f}% of states table)"
+                               + (" · *not used anywhere → exclude candidate*" if candidate else ""), link=eid))
+    if exclude:
+        info["exclude"] = exclude
     for eid, _n, last in sorted(rows, key=lambda x: x[0]):
         e = ctx.entities.get(eid)
         if not e or e.get("disabled_by") or ctx.ig_entity(eid):
@@ -935,8 +1016,139 @@ def check_recorder(ctx, r):
         ts = parse_ts(last)
         d = age_days(ts, ctx.now)
         if d is not None and d > a.stale_days:
-            stale.append(item(eid, f"`{eid}` — last recorded change {fmt_age(d)} ago", group=e.get("platform")))
+            stale.append(item(eid, f"`{eid}` — last recorded change {fmt_age(d)} ago", group=e.get("platform"),
+                              link=eid))
     return noisy, stale, info
+
+
+# Share of the states table above which an unused entity is suggested for `recorder: exclude:`
+EXCLUDE_MIN_SHARE = 0.01
+
+
+def recorder_snippet(entities):
+    """Ready-to-paste configuration.yaml block that stops recording the given entities."""
+    return "\n".join(["recorder:", "  exclude:", "    entities:"] + [f"      - {e}" for e in entities])
+
+
+def check_nav(ctx, r):
+    """Dashboard `navigation_path`s that lead to a view or dashboard that doesn't exist."""
+    bad = defaultdict(set)
+    reasons = {}
+    for label, path in r.nav:
+        if not path.startswith("/"):
+            continue
+        parts = re.split(r"[?#]", path, maxsplit=1)[0].strip("/").split("/")
+        dash = parts[0]
+        if not dash or ctx._match("dashboards", dash):
+            continue
+        if dash in r.dash_views:
+            views = r.dash_views[dash]
+            if views is not None and len(parts) > 1 and parts[1] and parts[1] not in views:
+                bad[path].add(label)
+                reasons[path] = (f"view `{parts[1]}` doesn't exist in dashboard `{dash}`", f"/{dash}")
+        elif dash.startswith("dashboard-"):        # HA's own naming for UI dashboards
+            bad[path].add(label)
+            reasons[path] = (f"dashboard `{dash}` doesn't exist", None)
+    return [item(p, f"`{p}` — {reasons[p][0]} — used in: {short_list(srcs, 3)}", link=reasons[p][1])
+            for p, srcs in bad.items()]
+
+
+_DATA_KEYS = {"data", "data_template", "target", "variables", "response_variable", "fields"}
+
+
+def _old_syntax(kind, doc):
+    """Counter of legacy syntax still accepted by HA (service:, platform:, singular top-level keys)."""
+    issues = Counter()
+    if "use_blueprint" in doc:
+        return issues                       # the blueprint author owns that syntax
+
+    def walk(obj, depth=0):
+        if depth > MAX_DEPTH:
+            return
+        if isinstance(obj, dict):
+            if isinstance(obj.get("service"), str) and "action" not in obj:
+                issues["`service:` → `action:`"] += 1
+            for k, v in obj.items():
+                if k not in _DATA_KEYS:
+                    walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for i in obj:
+                walk(i, depth + 1)
+
+    if kind == "automation":
+        for k in ("trigger", "condition", "action"):
+            if k in doc and f"{k}s" not in doc:
+                issues[f"`{k}:` → `{k}s:`"] += 1
+        trig = doc.get("triggers", doc.get("trigger"))
+        for t in trig if isinstance(trig, list) else [trig]:
+            if isinstance(t, dict) and "platform" in t and "trigger" not in t:
+                issues["`platform:` → `trigger:`"] += 1
+        walk(doc.get("actions", doc.get("action")))
+    else:
+        walk(doc.get("sequence"))
+    return issues
+
+
+def check_deprecated(ctx, r):
+    out = []
+    for kind, name, doc, key in r.auto_docs:
+        if kind == "automation" and ctx._match("entities", f"automation.{slugify_name(name)}"):
+            continue
+        if kind == "script" and ctx.ig_entity(f"script.{key}"):
+            continue
+        issues = _old_syntax(kind, doc)
+        if not issues:
+            continue
+        what = ", ".join(f"{k}" + (f" ×{n}" if n > 1 else "") for k, n in sorted(issues.items()))
+        link = (f"/config/automation/edit/{key}" if kind == "automation" and key
+                else f"/config/script/edit/{key}" if kind == "script" else None)
+        out.append(item(f"{kind}:{key or name}", f"**{name}** — {what}", group=kind, link=link))
+    return out
+
+
+def check_unused(ctx, r):
+    """Areas without devices/entities, floors without areas, labels and zones nobody uses."""
+    out = []
+    used_areas = {e.get("area_id") for e in ctx.entities.values()} | \
+                 {d.get("area_id") for d in ctx.devices.values()}
+    for aid, a in sorted(ctx.areas.items()):
+        name = a.get("name") or aid
+        if aid in used_areas or ctx._match("areas", aid, name):
+            continue
+        note = " (but targeted by automations/cards — they do nothing)" if aid in r.areas else ""
+        out.append(item(f"area:{aid}", f"Area **{name}** — no devices or entities{note}", group="area",
+                        link=f"/config/areas/area/{aid}"))
+
+    floors = [f for f in as_list(dget(ctx.jload("core.floor_registry"), "data", "floors")) if isinstance(f, dict)]
+    used_floors = {a.get("floor_id") for a in ctx.areas.values()} | r.floors
+    for f in floors:
+        fid, name = f.get("floor_id"), f.get("name") or f.get("floor_id")
+        if fid and fid not in used_floors and not ctx._match("floors", fid, name):
+            out.append(item(f"floor:{fid}", f"Floor **{name}** — no areas", group="floor",
+                            link="/config/areas/dashboard"))
+
+    labels = [x for x in as_list(dget(ctx.jload("core.label_registry"), "data", "labels")) if isinstance(x, dict)]
+    used_labels = set(r.labels)
+    for coll in (ctx.entities.values(), ctx.devices.values(), ctx.areas.values()):
+        for x in coll:
+            used_labels.update(x.get("labels") or [])
+    for lb in labels:
+        lid, name = lb.get("label_id"), lb.get("name") or lb.get("label_id")
+        if lid and lid not in used_labels and not ctx._match("labels", lid, name):
+            out.append(item(f"label:{lid}", f"Label **{name}** — not on any entity, device, area or automation",
+                            group="label", link="/config/labels"))
+
+    zones = [z for z in as_list(dget(ctx.jload("zone"), "data", "items")) if isinstance(z, dict)]
+    zone_eids = {e.get("unique_id"): eid for eid, e in ctx.entities.items()
+                 if eid.startswith("zone.") and e.get("platform") == "zone"}
+    for z in zones:
+        name = z.get("name") or z.get("id")
+        eid = zone_eids.get(z.get("id")) or f"zone.{slugify_name(name)}"
+        if eid in r.loose or eid in r.strict or ctx.ig_entity(eid) or ctx._match("zones", name):
+            continue
+        out.append(item(f"zone:{eid}", f"Zone **{name}** (`{eid}`) — no automation, script or dashboard uses it "
+                                       "(still shown as a location)", group="zone", link="/config/zone"))
+    return out
 
 
 # ══ Public API ═══════════════════════════════════════════════════════════════
@@ -966,7 +1178,7 @@ def make_options(options=None):
     )
 
 
-def run_audit(config_dir, options=None, states=None, previous_ids=None):
+def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=None):
     """Run every check. Blocking — call it from an executor inside Home Assistant.
 
     config_dir    path of the HA config directory
@@ -974,6 +1186,9 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None):
     states        optional list of live states: [{"entity_id", "state", "attributes",
                   "last_changed"}]; without it core.restore_state is used
     previous_ids  ids returned by the previous run → enables the "new" diff
+    ignored       finding ids ("<section>|<id>") the user chose to ignore; they move to the
+                  "Ignored by you" section and stop counting. The ignore file's `findings:`
+                  glob patterns do the same.
 
     Returns (report, ids). `report` is JSON-serialisable; `ids` is the list of
     finding identifiers to pass as previous_ids next time.
@@ -1000,15 +1215,42 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None):
     ent, stats = guard("entities", lambda: check_entities(ctx, r, used),
                        ({}, {"diagnostic_skipped": 0}))
     found.update(ent)
+    found["nav"] = guard("dashboard links", lambda: check_nav(ctx, r), [])
     found["auto"], found["scr"] = guard("automations", lambda: check_automations(ctx, r, used), ([], []))
+    found["dep"] = guard("old syntax", lambda: check_deprecated(ctx, r), [])
     found["ce"], found["dev"], found["noarea"], found["ceoff"] = guard(
         "devices", lambda: check_devices(ctx), ([], [], [], []))
+    found["unused"] = guard("areas/labels/zones", lambda: check_unused(ctx, r), [])
     found["noisy"], found["stale"], dbinfo = guard(
-        "recorder", lambda: check_recorder(ctx, r), ([], [], {"skipped": "check failed"}))
+        "recorder", lambda: check_recorder(ctx, r, used), ([], [], {"skipped": "check failed"}))
+    exclude = dbinfo.pop("exclude", None)
     found["yerr"] = [item(f, f"`{f}` — {e}") for f, e in ctx.errors]
 
+    # the "new" diff covers ignored findings too, so un-ignoring one later doesn't flag it as new
     cur = {f"{k}|{i['id']}" for k, _, c, _ in SECTIONS if c for i in found.get(k, [])}
     new_ids = cur if previous_ids is None else cur - set(previous_ids)
+
+    exact = set(ignored or [])
+    pats = ctx.ignore.get("findings")
+    pats = [str(x).lower() for x in (pats if isinstance(pats, list) else [pats] if pats else [])]
+
+    def is_ignored(fid):
+        return fid in exact or any(fnmatch.fnmatch(fid.lower(), x) for x in pats)
+
+    hidden = []
+    for k, title, _c, _e in SECTIONS:
+        if k == "ignored" or k not in found:
+            continue
+        keep = []
+        for i in found[k]:
+            fid = f"{k}|{i['id']}"
+            if is_ignored(fid):
+                hidden.append(_as_ignored(k, i))
+            else:
+                keep.append(i)
+        found[k] = keep
+    found["ignored"] = hidden
+    new_ids = {f for f in new_ids if not is_ignored(f)}
     counts = {k: len(found.get(k, [])) for k, _, c, _ in SECTIONS if c}
 
     sections = []
@@ -1019,14 +1261,18 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None):
         is_new = (lambda i, k=k: counts_toward and f"{k}|{i['id']}" in new_ids)
         if k not in RANKED_SECTIONS:
             its = order_items(its, is_new)       # before truncation: new findings are never cut off
-        sections.append({
+        sec = {
             "key": k, "title": title, "counts": counts_toward, "empty": empty,
             "total": len(its), "truncated": max(0, len(its) - opts.max_items),
             "new": sum(1 for i in its if is_new(i)),
             "ranked": k in RANKED_SECTIONS,
-            "items": [{"id": i["id"], "text": i["text"], "group": i["group"], "new": bool(is_new(i))}
-                      for i in its[:opts.max_items]],
-        })
+            "items": [{**i, "new": bool(is_new(i))} for i in its[:opts.max_items]],
+        }
+        if k == "noisy" and exclude:
+            sec["snippet"] = recorder_snippet(exclude)
+            sec["snippet_note"] = ("Not used by any dashboard, automation or helper — add to "
+                                   "configuration.yaml to stop recording them (check first):")
+        sections.append(sec)
 
     report = {
         "version": VERSION,
@@ -1044,6 +1290,69 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None):
         "sections": sections,
     }
     return report, sorted(cur)
+
+
+def _as_ignored(k, i, new=False):
+    """A finding as it is listed in the 'Ignored by you' section (its id becomes '<section>|<id>')."""
+    return {"id": f"{k}|{i['id']}", "text": i["text"], "group": section_label(SEC_META[k][0]),
+            "link": i.get("link"), "sec": k, "orig_group": i.get("group"), "orig_id": i["id"], "new": new}
+
+
+def set_ignored(report, fid, ignore):
+    """Move one finding into / out of the 'Ignored by you' section of a stored report, in place,
+    keeping every count right. Returns False when the finding isn't in the report (e.g. it was
+    truncated or no longer exists; the next run applies the change anyway)."""
+    k, _, iid = fid.partition("|")
+    if k not in SEC_META or k == "ignored":
+        return False
+    secs = report.get("sections") or []
+    by_key = {s["key"]: s for s in secs}
+    ign = by_key.get("ignored")
+    summ = report.setdefault("summary", {"total": 0, "new": 0, "counts": {}})
+    if ignore:
+        src = by_key.get(k)
+        it = next((i for i in (src or {}).get("items", []) if i["id"] == iid), None)
+        if it is None:
+            return False
+        src["items"].remove(it)
+        src["total"] -= 1
+        if it.get("new"):
+            src["new"] -= 1
+            summ["new"] = max(0, summ.get("new", 0) - 1)
+        if src["counts"]:
+            summ["counts"][k] = summ["counts"].get(k, 1) - 1
+            summ["total"] = summ.get("total", 1) - 1
+        if ign is None:
+            title, _c, empty = SEC_META["ignored"]
+            ign = {"key": "ignored", "title": title, "counts": False, "empty": empty, "total": 0,
+                   "truncated": 0, "new": 0, "ranked": False, "items": []}
+            secs.append(ign)
+        ign["items"].append(_as_ignored(k, it))
+        ign["items"] = order_items(ign["items"], lambda _i: False)
+        ign["total"] += 1
+        return True
+    it = next((i for i in (ign or {}).get("items", []) if i["id"] == fid), None)
+    if it is None:
+        return False
+    ign["items"].remove(it)
+    ign["total"] -= 1
+    dst = by_key.get(k)
+    if dst is None:          # section was hidden because it was empty: put it back in its place
+        title, counts_toward, empty = SEC_META[k]
+        dst = {"key": k, "title": title, "counts": counts_toward, "empty": empty, "total": 0,
+               "truncated": 0, "new": 0, "ranked": k in RANKED_SECTIONS, "items": []}
+        order = [key for key, *_ in SECTIONS]
+        pos = next((n for n, s in enumerate(secs) if order.index(s["key"]) > order.index(k)), len(secs))
+        secs.insert(pos, dst)
+    dst["items"].append({"id": iid, "text": it["text"], "group": it.get("orig_group"),
+                         "link": it.get("link"), "new": False})
+    if not dst.get("ranked"):
+        dst["items"] = order_items(dst["items"], lambda i: i.get("new"))
+    dst["total"] += 1
+    if dst["counts"]:
+        summ["counts"][k] = summ["counts"].get(k, 0) + 1
+        summ["total"] = summ.get("total", 0) + 1
+    return True
 
 
 def group_key(entry):
@@ -1085,4 +1394,6 @@ def render_markdown(report):
             L.append("")
         if sec["truncated"]:
             L.append(f"_…and {sec['truncated']} more_")
+        if sec.get("snippet"):
+            L += ["", sec.get("snippet_note", ""), "", "```yaml", sec["snippet"], "```"]
     return "\n".join(L) + "\n"

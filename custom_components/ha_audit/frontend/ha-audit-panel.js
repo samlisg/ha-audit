@@ -3,7 +3,7 @@
  * This file is public (static) but contains NO data: the report is fetched through
  * the authenticated WebSocket API (admin only) with hass.callWS().
  */
-const RED = new Set(["ghost", "disref", "reg", "yerr", "dev", "res"]);
+const RED = new Set(["ghost", "nav", "disref", "reg", "yerr", "dev", "res"]);
 const OPEN_BY_DEFAULT = new Set(["ghost", "auto", "res", "reg", "dev"]);
 
 // Sections whose order is a ranking (kept as the engine sent it); newer reports also send `ranked`.
@@ -16,6 +16,17 @@ const byItem = (a, b) => (b.new - a.new) || COLLATOR.compare(plain(a.text), plai
 // Groups: those holding new findings first, then alphabetically, the ungrouped ("other") last.
 const byGroup = ([ga, ia], [gb, ib]) =>
   (ib.some((i) => i.new) - ia.some((i) => i.new)) || ((ga === "") - (gb === "")) || COLLATOR.compare(ga, gb);
+
+// A finding's `link`: https URL (new tab), HA path (in-app navigation) or entity id (more-info dialog).
+const ENTITY_RE = /^[a-z_]+\.[a-z0-9_]+$/;
+const linked = (i) => {
+  const t = inline(i.text), l = i.link;
+  if (typeof l !== "string" || !l) return t;
+  if (/^https:\/\//.test(l)) return `<a class="lnk" href="${esc(l)}" target="_blank" rel="noopener noreferrer">${t}</a>`;
+  if (/^\/[^/]/.test(l)) return `<a class="lnk" href="${esc(l)}" data-nav="1">${t}</a>`;
+  if (ENTITY_RE.test(l)) return `<a class="lnk" href="#" data-entity="${esc(l)}">${t}</a>`;
+  return t;
+};
 
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -53,8 +64,14 @@ button.icon:hover{background:rgba(255,255,255,.18)}
 .pill b{display:block;font-size:28px;line-height:1.1}
 .pill span{font-size:11.5px;color:var(--secondary-text-color);text-transform:uppercase;letter-spacing:.04em}
 .pill.pn b{color:var(--primary-color)}
-input.q{width:100%;box-sizing:border-box;padding:11px 14px;border-radius:12px;border:1px solid var(--divider-color);
-  background:var(--card-background-color);color:var(--primary-text-color);font-size:15px;margin-bottom:14px}
+.bar{display:flex;gap:8px;margin-bottom:14px}
+input.q{flex:1;min-width:0;box-sizing:border-box;padding:11px 14px;border-radius:12px;border:1px solid var(--divider-color);
+  background:var(--card-background-color);color:var(--primary-text-color);font-size:15px}
+button.chip{flex:none;border:1px solid var(--divider-color);background:var(--card-background-color);color:var(--primary-text-color);
+  border-radius:12px;padding:0 14px;font:inherit;font-size:14px;cursor:pointer;white-space:nowrap}
+button.chip[aria-pressed="true"]{background:var(--primary-color);border-color:var(--primary-color);color:var(--text-primary-color,#fff)}
+button.chip[disabled]{opacity:.5;cursor:default}
+button.chip.sm{padding:3px 10px;font-size:12.5px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:9px;margin-bottom:18px}
 .tile{background:var(--card-background-color);border:1px solid var(--divider-color);border-left:5px solid var(--success-color,#2e9e5b);
   border-radius:12px;padding:10px 12px;cursor:pointer}
@@ -73,7 +90,19 @@ summary.ok .c{background:var(--success-color,#2e9e5b);color:#fff}
 .body{padding:2px 14px 12px;border-top:1px solid var(--divider-color)}
 .g{font-weight:600;font-size:12.5px;color:var(--secondary-text-color);margin:12px 0 4px;text-transform:uppercase;letter-spacing:.04em}
 ul{margin:4px 0;padding:0;list-style:none}
-li{padding:5px 0;border-bottom:1px dashed var(--divider-color);word-break:break-word}
+li{padding:5px 0;border-bottom:1px dashed var(--divider-color);word-break:break-word;display:flex;align-items:flex-start;gap:6px}
+li .tx{flex:1;min-width:0}
+a.lnk{color:inherit;text-decoration:none;cursor:pointer}
+a.lnk:hover,a.lnk:focus-visible{text-decoration:underline;text-decoration-color:var(--primary-color)}
+a.lnk[target]::after{content:" ↗";color:var(--secondary-text-color);font-size:12px}
+button.ig{flex:none;background:transparent;border:0;border-radius:8px;color:var(--secondary-text-color);cursor:pointer;
+  font:inherit;font-size:12.5px;padding:1px 6px;opacity:.6}
+li:hover button.ig,button.ig:focus-visible{opacity:1}
+button.ig:hover{background:var(--secondary-background-color)}
+button.ig[disabled]{opacity:.3;cursor:default}
+.sniphead{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:var(--secondary-text-color)}
+pre.snip{background:var(--secondary-background-color);border-radius:8px;padding:10px 12px;margin:6px 0 0;overflow:auto;font-size:12.5px}
+.notice{color:var(--error-color,#d6453d)}
 li:last-child{border:0}
 code{background:var(--secondary-background-color);border-radius:6px;padding:1px 6px;font-size:13px}
 .new{display:inline-block;background:var(--primary-color);color:#fff;border-radius:6px;font-size:10px;padding:0 6px;margin-left:6px;vertical-align:middle}
@@ -93,6 +122,9 @@ class HaAuditPanel extends HTMLElement {
     this._open = new Set();
     this._seeded = false;
     this._query = "";
+    this._onlyNew = false;
+    this._busy = false;
+    this._notice = "";
     this._unsub = null;
     this._subscribing = false;
     this._loading = false;
@@ -107,7 +139,7 @@ class HaAuditPanel extends HTMLElement {
       <div class="top"><span id="menu"></span><h1>HA Audit</h1><button class="icon" id="reload" title="Reload report">↻</button><button class="run" id="run">▶ Run now</button></div>
       <div class="wrap">
         <div id="head"></div>
-        <input class="q" id="q" type="search" placeholder="🔎 Filter… (entity, card, automation)">
+        <div class="bar"><input class="q" id="q" type="search" placeholder="🔎 Filter… (entity, card, automation)"><button class="chip" id="onlynew" aria-pressed="false" title="Show only findings that are new since the last run">✨ Only new</button></div>
         <div id="grid" class="grid"></div>
         <div id="list"></div>
         <footer>Read-only audit · review manually before deleting anything</footer>
@@ -118,6 +150,12 @@ class HaAuditPanel extends HTMLElement {
       this._query = e.target.value.toLowerCase();
       this._applyFilter();
     });
+    this.shadowRoot.getElementById("onlynew").addEventListener("click", () => {
+      this._onlyNew = !this._onlyNew;
+      this._syncOnlyNew();
+      this._applyFilter();
+    });
+    this.shadowRoot.getElementById("list").addEventListener("click", (e) => this._onListClick(e));
     this.shadowRoot.getElementById("list").addEventListener("toggle", (e) => {
       const d = e.target;
       if (d.tagName === "DETAILS" && d.id) d.open ? this._open.add(d.id) : this._open.delete(d.id);
@@ -218,6 +256,65 @@ class HaAuditPanel extends HTMLElement {
     this._load();        // authoritative refresh (covers a run that was already in progress)
   }
 
+  _onListClick(e) {
+    const ig = e.target.closest("button.ig");
+    if (ig) { this._ignore(ig.dataset.fid, ig.dataset.ignore === "1"); return; }
+    const cp = e.target.closest("button.copy");
+    if (cp) { this._copy(cp); return; }
+    const a = e.target.closest("a.lnk");
+    if (!a) return;
+    if (a.dataset.entity) {
+      e.preventDefault();
+      this.dispatchEvent(new CustomEvent("hass-more-info", {
+        detail: { entityId: a.dataset.entity }, bubbles: true, composed: true }));
+    } else if (a.dataset.nav && !(e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0)) {
+      e.preventDefault();                       // in-app navigation, like HA's own links
+      history.pushState(null, "", a.getAttribute("href"));
+      window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+    }
+  }
+
+  async _ignore(fid, ignore) {
+    if (this._busy || !fid) return;
+    this._busy = true;
+    this.shadowRoot.querySelectorAll("button.ig").forEach((b) => { b.disabled = true; });
+    try {
+      const res = await this._hass.callWS({ type: "ha_audit/ignore", finding: fid, ignore });
+      this._report = res.report;
+      this._notice = "";
+    } catch (e) {
+      this._notice = (e && e.message) || String(e);
+    }
+    this._busy = false;
+    this._render();
+  }
+
+  async _copy(btn) {
+    const pre = btn.closest(".body").querySelector("pre.snip");
+    if (!pre) return;
+    try {
+      await navigator.clipboard.writeText(pre.textContent);
+      btn.textContent = "✓ Copied";
+    } catch (_e) {                                // no clipboard over plain http: select it instead
+      const range = document.createRange();
+      range.selectNodeContents(pre);
+      const sel = this.shadowRoot.getSelection ? this.shadowRoot.getSelection() : window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      btn.textContent = "Selected — press Ctrl+C";
+    }
+    setTimeout(() => { btn.textContent = "Copy"; }, 2500);
+  }
+
+  _syncOnlyNew() {
+    const b = this.shadowRoot.getElementById("onlynew");
+    const n = this._report?.summary?.new || 0;
+    if (!n && this._onlyNew) this._onlyNew = false;          // nothing new any more
+    b.setAttribute("aria-pressed", String(this._onlyNew));
+    b.disabled = !n;
+    b.textContent = n ? `✨ Only new (${n})` : "✨ Only new";
+  }
+
   _render() {
     const root = this.shadowRoot;
     const run = root.getElementById("run");
@@ -250,7 +347,8 @@ class HaAuditPanel extends HTMLElement {
     const dbtxt = db.rows ? ` · DB ${db.size_mb} MB, ${db.rows.toLocaleString()} rows` : "";
     head.innerHTML = `
       <div class="sub">${esc(when)} (<span id="age">${esc(ago(r.generated))}</span>) · ${m.entities} entities · ${m.devices} devices · ${m.entries} integrations${esc(dbtxt)}</div>
-      <div class="sub">${esc((r.notes || [])[0] || "")}</div>${runningNote}
+      <div class="sub">${esc((r.notes || [])[0] || "")}</div>${runningNote}${
+        this._notice ? `<div class="sub notice">⚠️ ${esc(this._notice)}</div>` : ""}
       <div class="hero">
         <div class="pill"><b>${r.summary.total}</b><span>findings</span></div>
         <div class="pill pn"><b>${r.summary.new}</b><span>new</span></div>
@@ -280,9 +378,17 @@ class HaAuditPanel extends HTMLElement {
           const nNew = items.filter((i) => i.new).length;
           if (grouped) body += `<div class="g">${esc(g || "other")} · ${items.length}${nNew ? ` <span class="new">${nNew} NEW</span>` : ""}</div>`;
           const list = ranked ? items : [...items].sort(byItem);
-          body += "<ul>" + list.map((i) => `<li>${inline(i.text)}${i.new ? '<span class="new">NEW</span>' : ""}</li>`).join("") + "</ul>";
+          body += "<ul>" + list.map((i) => {
+            const restore = s.key === "ignored";
+            const fid = restore ? i.id : `${s.key}|${i.id}`;
+            const btn = restore
+              ? `<button class="ig" data-fid="${esc(fid)}" data-ignore="0" title="Show this finding again">↩ Restore</button>`
+              : `<button class="ig" data-fid="${esc(fid)}" data-ignore="1" title="Ignore — hide this finding from now on (undo in “Ignored by you”)" aria-label="Ignore">🙈</button>`;
+            return `<li data-new="${i.new ? 1 : 0}"><span class="tx">${linked(i)}${i.new ? '<span class="new">NEW</span>' : ""}</span>${btn}</li>`;
+          }).join("") + "</ul>";
         });
         if (s.truncated) body += `<div class="more">…and ${s.truncated} more not shown</div>`;
+        if (s.snippet) body += `<div class="sniphead"><span>${esc(s.snippet_note || "")}</span><button class="chip sm copy">Copy</button></div><pre class="snip">${esc(s.snippet)}</pre>`;
       }
       blocks += `<details id="s-${s.key}"${this._open.has("s-" + s.key) ? " open" : ""}>
         <summary class="${sev}"><span>${esc(s.title)}</span><span class="c">${s.total}</span></summary>
@@ -290,17 +396,19 @@ class HaAuditPanel extends HTMLElement {
     }
     grid.innerHTML = tiles;
     list.innerHTML = blocks;
+    this._syncOnlyNew();
     this._applyFilter();
   }
 
   _applyFilter() {
-    const q = this._query;
+    const q = this._query, onlyNew = this._onlyNew, filtering = !!q || onlyNew;
     this.shadowRoot.querySelectorAll("#list details").forEach((d) => {
       let any = false;
       d.querySelectorAll("ul").forEach((ul) => {
         let shown = false;
         ul.querySelectorAll("li").forEach((li) => {
-          const m = !q || li.textContent.toLowerCase().includes(q);
+          const text = (li.querySelector(".tx") || li).textContent.toLowerCase();
+          const m = (!q || text.includes(q)) && (!onlyNew || li.dataset.new === "1");
           li.style.display = m ? "" : "none";
           if (m) shown = true;
         });
@@ -309,8 +417,8 @@ class HaAuditPanel extends HTMLElement {
         if (head?.classList.contains("g")) head.style.display = shown ? "" : "none";
         if (shown) any = true;
       });
-      d.style.display = !q || any ? "" : "none";
-      if (q && any) d.open = true;
+      d.style.display = !filtering || any ? "" : "none";
+      if (filtering && any) d.open = true;
     });
   }
 }

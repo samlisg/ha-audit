@@ -37,10 +37,11 @@ Works on the phone too (dark and light):
 | Area | Checks |
 |---|---|
 | **HACS** | unused frontend cards (matched against the real custom elements inside each card's JS), unused integrations, archived repos, missing/duplicate dashboard resources, cards not registered as resources, leftover `custom_components`, unused blueprints |
-| **Entities** | orphaned entities (not used in dashboards, automations, templates, helpers, areas, labels, voice exposure, energy…), unused helpers, **references to entities that don't exist**, references to disabled entities, registry leftovers of removed integrations, `_2` duplicates, unavailable entities |
-| **Automations** | broken (unavailable), disabled, never triggered / stale, duplicate aliases, unreferenced scripts & scenes |
-| **Devices** | config entries without entities/devices, dead/orphaned devices, devices without area (info) |
-| **Recorder** | DB size, noisiest entities, entities silent for N days (read-only SQLite, with timeout) |
+| **Entities** | orphaned entities (not used in dashboards, automations, templates, helpers, areas, labels, voice exposure, energy…), unused helpers, **references to entities that don't exist** (also scripts called as `action: script.x`), references to disabled entities, registry leftovers of removed integrations, `_2` duplicates, unavailable entities |
+| **Dashboards** | `navigation_path` links to views or dashboards that don't exist |
+| **Automations** | broken (unavailable), disabled, never triggered / stale, duplicate aliases, unreferenced scripts & scenes, old syntax that still works (`service:` → `action:`, `platform:` → `trigger:`, `trigger:` → `triggers:` …, info) |
+| **Devices & areas** | config entries without entities/devices, dead/orphaned devices, areas without devices/entities, floors without areas, unused labels and zones, devices without area (info) |
+| **Recorder** | DB size, noisiest entities with a ready-to-paste `recorder: exclude:` block for the ones nothing uses, entities silent for N days (read-only SQLite, with timeout) |
 | **Other** | YAML/JSON files that fail to parse, "new since last run" diff, ignore file |
 
 Detection understands `!include` / `!secret`, Jinja templates, entity registry UUIDs
@@ -55,6 +56,7 @@ Detection understands `!include` / `!secret`, Jinja templates, entity registry U
   The panel's JS file is public but contains no data.
 * The sidebar panel is **admin-only**.
 * The audit only *reads* files in your config directory and the recorder DB (SQLite opened `mode=ro`).
+  The only thing it saves is its own report and your 🙈 ignore list, in `/config/.storage/ha_audit`.
 * The sensors expose only small counters, never entity names.
 
 ## Install
@@ -81,6 +83,12 @@ Copy `custom_components/ha_audit/` into `/config/custom_components/ha_audit/` an
 ## Using it
 
 * **Sidebar panel** (`/ha-audit`) – summary tiles, collapsible sections, live filter, `NEW` badges.
+  * Every list shows new findings first, then the rest alphabetically.
+  * Click a finding to open it: the entity's dialog, the automation/script/scene editor, the device,
+    the integration, or the GitHub repo of a HACS item.
+  * **✨ Only new** shows just what appeared since the last run.
+  * **🙈** hides a finding you've checked and want to keep. Hidden findings move to *Ignored by you*,
+    where **↩ Restore** brings them back. The list is kept in HA Audit's own storage; your config isn't touched.
   If another dashboard already uses `/ha-audit`, the panel is registered at `/ha-audit-report` instead
   (a warning is logged) and your dashboard is never touched.
 * **Sensors** – `sensor.ha_audit_findings` (attributes = counts per category),
@@ -121,7 +129,8 @@ tap_action:
 
 ## Ignoring false positives
 
-Create `/config/ha_audit_ignore.yaml` (glob patterns, case-insensitive, all keys optional):
+The quickest way is the **🙈** button next to a finding in the panel. For rules that cover many
+findings, create `/config/ha_audit_ignore.yaml` (glob patterns, case-insensitive, all keys optional):
 
 ```yaml
 entities:       [sensor.always_quiet_*, light.test_*]
@@ -130,6 +139,12 @@ platforms:      [zha]                  # everything from an integration
 hacs:           ["*mushroom*", "hacs/integration"]
 devices:        ["Test device*"]
 config_entries: [Backup]
+areas:          [Garage]               # by id or name
+floors:         [attic]
+labels:         ["Old*"]
+zones:          [Work]
+dashboards:     [dashboard-test]       # skip link checks inside these url paths
+findings:       ["dep|*", "unused|zone:*"]   # any finding by "<section>|<id>"
 ```
 
 ## Standalone CLI

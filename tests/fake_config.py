@@ -54,6 +54,15 @@ template:
       entity_id: light.missing_one
     - service: switch.turn_on
       entity_id: switch.disabled_sw
+- id: a3
+  alias: New style
+  triggers:
+    - trigger: zone
+      entity_id: person.me
+      zone: zone.gym
+  actions:
+    - action: script.missing_script
+    - action: script.used_script
 """)
     w(root / "sensors.yaml", "[]")
     w(root / "scripts.yaml", """
@@ -64,8 +73,12 @@ old_script:
   alias: Old
   sequence: []
 """)
-    w(s / "lovelace", json.dumps({"data": {"config": {"views": [{"cards": [
+    w(s / "lovelace", json.dumps({"data": {"config": {"views": [{"path": "home", "cards": [
         {"type": "custom:mushroom-light-card", "entity": "light.kitchen"},
+        {"type": "button", "tap_action": {"action": "navigate", "navigation_path": "/lovelace/home"}},
+        {"type": "button", "tap_action": {"action": "navigate", "navigation_path": "/lovelace/nope#x"}},
+        {"type": "button", "tap_action": {"action": "navigate", "navigation_path": "/dashboard-gone/a"}},
+        {"type": "button", "tap_action": {"action": "navigate", "navigation_path": "/config/areas"}},
         {"type": "entities", "card_mod": {"style": ""}, "entities": [{"entity": "sensor.temp_a"}]}]}]}}}))
     w(s / "lovelace_resources", json.dumps({"data": {"items": [
         {"url": "/hacsfiles/lovelace-mushroom/m.js?v=1"},
@@ -84,7 +97,9 @@ old_script:
         {"entry_id": "e2", "domain": "zha", "title": "Empty ZHA"},
         {"entry_id": "e3", "domain": "x", "title": "Off", "disabled_by": "user"}]}}))
     ents = [
-        ("light.kitchen", "u1", "goodint", "e1", "d1", {}),
+        ("light.kitchen", "u1", "goodint", "e1", "d1", {"labels": ["kitchen_lbl"]}),
+        ("zone.work", "u14", "zone", None, None, {"unique_id": "z1"}),
+        ("zone.gym", "u15", "zone", None, None, {"unique_id": "z2"}),
         ("binary_sensor.motion", "u2", "goodint", "e1", "d1", {}),
         ("sensor.temp_a", "u3", "goodint", "e1", "d1", {}),
         ("sensor.temp_b", "u4", "goodint", "e1", "d1", {}),
@@ -101,6 +116,14 @@ old_script:
     w(s / "core.entity_registry", json.dumps({"data": {"entities": [
         {"entity_id": e, "id": u, "platform": p, "config_entry_id": c, "device_id": d, **extra}
         for e, u, p, c, d, extra in ents]}}))
+    w(s / "core.area_registry", json.dumps({"data": {"areas": [
+        {"id": "living_room", "name": "Living room", "floor_id": "ground"},
+        {"id": "garage", "name": "Garage", "floor_id": "ground"}]}}))
+    w(s / "core.floor_registry", json.dumps({"data": {"floors": [
+        {"floor_id": "ground", "name": "Ground"}, {"floor_id": "attic", "name": "Attic"}]}}))
+    w(s / "core.label_registry", json.dumps({"data": {"labels": [
+        {"label_id": "kitchen_lbl", "name": "Kitchen"}, {"label_id": "old_lbl", "name": "Old stuff"}]}}))
+    w(s / "zone", json.dumps({"data": {"items": [{"id": "z1", "name": "Work"}, {"id": "z2", "name": "Gym"}]}}))
     w(s / "core.device_registry", json.dumps({"data": {"devices": [
         {"id": "d1", "name": "Dev1", "config_entries": ["e1"]},
         {"id": "d2", "name": "Empty dev", "config_entries": ["e1"]},
