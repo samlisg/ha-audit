@@ -37,7 +37,7 @@ Works on the phone too (dark and light):
 | Area | Checks |
 |---|---|
 | **HACS** | unused frontend cards (matched against the real custom elements inside each card's JS), unused integrations, archived repos, missing/duplicate dashboard resources, cards not registered as resources, leftover `custom_components`, unused blueprints |
-| **Entities** | orphaned entities (not used in dashboards, automations, templates, helpers, areas, labels, voice exposure, energy…), unused helpers, **references to entities that don't exist** (also scripts called as `action: script.x`), references to disabled entities, registry leftovers of removed integrations, `_2` duplicates, unavailable entities |
+| **Entities** | orphaned entities (not used in dashboards, automations, templates, helpers, areas, labels, voice exposure, energy…), unused helpers, **references to entities that don't exist** (also scripts called as `action: script.x`), references to disabled entities, registry leftovers of removed integrations, `_2` duplicates, unavailable entities (how long is worked out from the recorder and earlier audits, so a restart doesn't reset it), disabled entities nobody uses (info) |
 | **Dashboards** | `navigation_path` links to views or dashboards that don't exist |
 | **Automations** | broken (unavailable), disabled, never triggered / stale, duplicate aliases, unreferenced scripts & scenes, old syntax that still works (`service:` → `action:`, `platform:` → `trigger:`, `trigger:` → `triggers:` …, info) |
 | **Devices & areas** | config entries without entities/devices, dead/orphaned devices, areas without devices/entities, floors without areas, unused labels and zones, devices without area (info) |
@@ -46,7 +46,9 @@ Works on the phone too (dark and light):
 
 Detection understands `!include` / `!secret`, Jinja templates, entity registry UUIDs
 (device triggers/actions), `area_id` / `label_id` / `floor_id` targets, UI helpers
-(template, group, utility_meter, threshold…), the Energy dashboard and voice exposure.
+(template, group, utility_meter, threshold…), the Energy dashboard, voice exposure, and entities used in
+`pyscript/`, `python_scripts/`, `appdaemon/` and `custom_templates/`. Automations and scripts inside packages are
+checked too. Discoveries you chose to ignore in Home Assistant are left alone.
 
 ## 🔒 Security model
 

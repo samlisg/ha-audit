@@ -21,6 +21,7 @@ What it checks
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import logging
@@ -29,13 +30,13 @@ import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 _LOGGER = logging.getLogger(__name__)
 MAX_DEPTH = 80          # guards against cyclic YAML aliases / absurdly nested JSON
@@ -186,8 +187,10 @@ def short_list(items, n=3):
 # ══ Context: files, registries, states ═══════════════════════════════════════
 
 class Ctx:
-    def __init__(self, config_dir, opts, states=None):
+    def __init__(self, config_dir, opts, states=None, unavail_memory=None):
         self.args = opts                  # option namespace (see make_options)
+        self.unavail_memory = as_dict(unavail_memory)   # entity_id → iso time first seen unavailable
+        self.gone_since = {}              # entity_id → datetime, see unavailable_since()
         self._states_in = states          # live states list (from HA) or None
         self.config = Path(config_dir)
         self.storage = self.config / ".storage"
@@ -315,7 +318,7 @@ class Refs:
         self.yaml_domains = set()             # keys / platforms seen in config YAML
         self.res_urls = set()
         self.auto_items = []                  # (alias, id) for automations
-        self.auto_docs = []                   # (kind, name, doc, key) automations/scripts, for syntax checks
+        self.auto_docs = []                   # (kind, name, doc, key, file) automations/scripts, for syntax checks
         self.nav = []                         # (label, navigation_path) found in dashboards/cards
         self.dash_views = {}                  # dashboard url_path → set of view paths/indexes (None = unknown)
         self.db_url = ""
@@ -436,6 +439,56 @@ def yaml_defs(obj, refs, _depth=0):
             yaml_defs(i, refs, _depth + 1)
 
 
+def _is_automation(d):
+    return isinstance(d, dict) and ("use_blueprint" in d or (
+        ("trigger" in d or "triggers" in d) and ("action" in d or "actions" in d)))
+
+
+def embedded_docs(obj, _depth=0):
+    """(kind, key, doc) of automations/scripts written inside configuration.yaml or a package."""
+    if _depth > 4 or not isinstance(obj, dict):
+        return
+    for k, v in obj.items():
+        base = str(k).split(" ")[0]           # `automation kitchen:` is valid too
+        if base == "automation" and isinstance(v, (list, dict)):
+            for d in v if isinstance(v, list) else [v]:
+                if _is_automation(d):
+                    yield "automation", str(d.get("id") or ""), d
+        elif base == "script" and isinstance(v, dict):
+            for key, d in v.items():
+                if isinstance(d, dict) and ("sequence" in d or "use_blueprint" in d):
+                    yield "script", str(key), d
+        elif isinstance(v, dict):
+            yield from embedded_docs(v, _depth + 1)
+
+
+CODE_DIRS = {"pyscript": "*.py", "python_scripts": "*.py", "appdaemon": "*.py", "custom_templates": "*.jinja"}
+
+
+def scan_code_files(ctx, refs, kd):
+    """Python scripts and Jinja macros use entities too — otherwise those look orphaned."""
+    for folder, pattern in CODE_DIRS.items():
+        base = ctx.config / folder
+        if not base.is_dir():
+            continue
+        for f in sorted(base.rglob(pattern)):
+            try:
+                if f.stat().st_size > 2_000_000:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            label = f"code: {f.relative_to(ctx.config).as_posix()}"
+            refs.docs += 1
+            # "used" only: in code, `notify.phone` may be a service, so never report these as missing
+            for m in ENTITY_RE.finditer(text):
+                if m.group(1) in kd:
+                    refs.loose[m.group(0)].add(label)
+            for m in TPL_STATES_RE.finditer(text):
+                if m.group(1) in kd:
+                    refs.loose[f"{m.group(1)}.{m.group(2)}"].add(label)
+
+
 def iter_yaml_files(root: Path):
     for dp, dns, fns in os.walk(root):
         dns[:] = [d for d in dns if d not in EXCLUDE_DIRS and not d.startswith(".")]
@@ -449,12 +502,14 @@ def collect_refs(ctx: Ctx) -> Refs:
 
     def scan_items(kind, obj, rel):
         """Label every automation/script/scene individually."""
+        if kind == "automation" and _is_automation(obj):
+            obj = [obj]                                   # one automation per file (!include_dir_list)
         if kind == "script" and isinstance(obj, dict):
             for key, v in obj.items():
                 r.yaml_defined.add(f"script.{key}")
                 name = v.get("alias", key) if isinstance(v, dict) else key
                 if isinstance(v, dict):
-                    r.auto_docs.append(("script", str(name), v, str(key)))
+                    r.auto_docs.append(("script", str(name), v, str(key), rel.as_posix()))
                 scan_doc(f"script: {name}", v, r, kd)
         elif isinstance(obj, list):
             for i, v in enumerate(obj):
@@ -462,7 +517,7 @@ def collect_refs(ctx: Ctx) -> Refs:
                     name = v.get("alias") or v.get("name") or v.get("id") or f"#{i + 1}"
                     if kind == "automation":
                         r.auto_items.append((str(v.get("alias", "")), str(v.get("id", "")), str(rel)))
-                        r.auto_docs.append(("automation", str(name), v, str(v.get("id") or "")))
+                        r.auto_docs.append(("automation", str(name), v, str(v.get("id") or ""), rel.as_posix()))
                     scan_doc(f"{kind}: {name}", v, r, kd)
         elif isinstance(obj, dict):
             scan_doc(f"{kind}: {rel}", obj, r, kd)
@@ -477,11 +532,11 @@ def collect_refs(ctx: Ctx) -> Refs:
             r.docs += 1
             top = len(parts) == 1
             kind = None
-            if (top and name.startswith("automation")) or parts[0] == "automations":
+            if (top and name.startswith("automation")) or parts[0] in ("automation", "automations"):
                 kind = "automation"
-            elif (top and name.startswith("script")) or parts[0] == "scripts":
+            elif (top and name.startswith("script")) or parts[0] in ("script", "scripts"):
                 kind = "script"
-            elif (top and name.startswith("scene")) or parts[0] == "scenes":
+            elif (top and name.startswith("scene")) or parts[0] in ("scene", "scenes"):
                 kind = "scene"
             if kind:
                 scan_items(kind, obj, rel)
@@ -492,9 +547,18 @@ def collect_refs(ctx: Ctx) -> Refs:
             else:
                 scan_doc(f"config: {rel}", obj, r, kd)
                 yaml_defs(obj, r)
+                for k, key, doc in embedded_docs(obj):
+                    title = str(doc.get("alias") or key or "unnamed")
+                    r.auto_docs.append((k, title, doc, key, rel.as_posix()))
+                    if k == "script":
+                        r.yaml_defined.add(f"script.{key}")
+                    else:
+                        r.auto_items.append((str(doc.get("alias", "")), key, str(rel)))
         except Exception as ex:  # noqa: BLE001 — one bad file must not stop the audit
             _LOGGER.debug("scan failed for %s", p, exc_info=True)
             ctx.errors.append((str(p.relative_to(ctx.config)), f"scan: {type(ex).__name__}: {str(ex)[:100]}"))
+
+    scan_code_files(ctx, r, kd)
 
     # storage dashboards
     dash_meta = {i.get("id"): i for i in as_list(dget(ctx.jload("lovelace_dashboards"), "data", "items"))
@@ -595,6 +659,7 @@ SECTIONS = [
     ("yerr", "⚠️ Files that failed to parse", True, "All files parsed."),
     ("dep", "🕰️ Old automation/script syntax (still works, info)", False,
      "Everything uses the current syntax."),
+    ("entoff", "🔇 Disabled entities nobody uses (info)", False, "None."),
     ("ceoff", "⏸️ Disabled config entries (info)", False, "None."),
     ("noarea", "📍 Devices without area (info)", False, "All devices have an area."),
     ("noisy", "📊 Recorder — noisiest entities (info)", False, "Recorder check skipped/unavailable."),
@@ -798,8 +863,68 @@ def check_blueprints(ctx, r):
     return res
 
 
+# After a restart HA sets every state's last_changed to "now"; changes this soon after the oldest
+# state are treated as part of the startup, not as the moment the entity really went away.
+RESTART_WINDOW = timedelta(minutes=30)
+
+
+def unavailable_since(ctx, r):
+    """{entity_id: datetime | None} — since when each unavailable entity has really been gone.
+
+    last_changed alone is useless after a restart, so it is combined with the recorder's history
+    and with what earlier audits remembered (ctx.unavail_memory)."""
+    changed = {eid: parse_ts(s.get("last_changed")) for eid, s in ctx.states.items()}
+    gone = [eid for eid, s in ctx.states.items() if s.get("state") == "unavailable"]
+    boot = min((t for t in changed.values() if t), default=None)
+    history = recorder_unavailable_since(ctx, r, gone)
+    out = {}
+    for eid in gone:
+        lc = changed[eid]
+        ts, exact = history.get(eid, (None, False))
+        candidates = [t for t in (lc, ts) if t]
+        # `exact`: the recorder saw it working before, so an older memory would be out of date
+        if not exact and (lc is None or boot is None or lc - boot <= RESTART_WINDOW):
+            mem = parse_ts(ctx.unavail_memory.get(eid))
+            if mem:
+                candidates.append(mem)
+        out[eid] = min(candidates) if candidates else None
+    return out
+
+
+def recorder_unavailable_since(ctx, r, eids):
+    """{entity_id: (datetime, exact)} from the recorder; `exact` when an earlier working state is on
+    record, otherwise the time is only a lower bound. Empty when the DB can't be used."""
+    out = {}
+    path, skipped = recorder_path(ctx, r)
+    if skipped or not eids:
+        return out
+    try:
+        with contextlib.closing(open_recorder(ctx, path)) as con:
+            cols = {row[1] for row in con.execute("PRAGMA table_info(states)")}
+            if "state" not in cols:
+                return out
+            ts_col = "last_updated_ts" if "last_updated_ts" in cols else "last_updated"
+            if list(con.execute("SELECT 1 FROM sqlite_master WHERE name='states_meta'")):
+                key, ids = "metadata_id", dict(con.execute("SELECT entity_id, metadata_id FROM states_meta"))
+            else:
+                key, ids = "entity_id", {e: e for e in eids}
+            for eid in eids:
+                if eid not in ids:
+                    continue
+                good = con.execute(f"SELECT {ts_col} FROM states WHERE {key}=? AND state!='unavailable' "
+                                   f"ORDER BY {ts_col} DESC LIMIT 1", (ids[eid],)).fetchone()
+                first = con.execute(f"SELECT MIN({ts_col}) FROM states WHERE {key}=? AND state='unavailable'"
+                                    + (f" AND {ts_col}>?" if good else ""),
+                                    (ids[eid], good[0]) if good else (ids[eid],)).fetchone()[0]
+                if parse_ts(first):
+                    out[eid] = (parse_ts(first), bool(good))
+    except Exception:  # noqa: BLE001 — optional precision; last_changed and the memory still work
+        _LOGGER.debug("unavailable history not read", exc_info=True)
+    return out
+
+
 def check_entities(ctx, r, used):
-    out = {k: [] for k in ("ent", "help", "ghost", "disref", "reg", "dup", "unavail")}
+    out = {k: [] for k in ("ent", "entoff", "help", "ghost", "disref", "reg", "dup", "unavail")}
     stats = {"diagnostic_skipped": 0}
     a = ctx.args
 
@@ -811,13 +936,11 @@ def check_entities(ctx, r, used):
         if e.get("entity_category") and not a.include_diagnostic:
             stats["diagnostic_skipped"] += 1
             continue
-        tags = []
-        if e.get("disabled_by"):
-            tags.append("disabled")
-        if e.get("hidden_by"):
-            tags.append("hidden")
         plat = e.get("platform", "?")
-        out["ent"].append(item(eid, f"`{eid}`" + (f" *({', '.join(tags)})*" if tags else ""), group=plat, link=eid))
+        if e.get("disabled_by"):      # costs nothing and is often the integration's own default
+            out["entoff"].append(item(eid, f"`{eid}` *(disabled by {e['disabled_by']})*", group=plat, link=eid))
+            continue
+        out["ent"].append(item(eid, f"`{eid}`" + (" *(hidden)*" if e.get("hidden_by") else ""), group=plat, link=eid))
 
     # unused helpers
     helpers = {i for i in ctx.entities if i.split(".")[0] in HELPER_DOMAINS}
@@ -868,13 +991,15 @@ def check_entities(ctx, r, used):
             continue
         dom = eid.split(".")[0]
         meta = ctx.entities.get(eid, {})
-        if meta.get("disabled_by") or dom in ("automation", "update") or ctx.ig_entity(eid):
+        attrs = s.get("attributes") or {}
+        restored = bool(attrs.get("restored"))
+        # update entities come and go with their source; only a leftover one is worth reporting
+        if meta.get("disabled_by") or dom == "automation" or (dom == "update" and not restored) or ctx.ig_entity(eid):
             continue
-        d = age_days(parse_ts(s.get("last_changed")), ctx.now)
+        d = age_days(ctx.gone_since.get(eid) or parse_ts(s.get("last_changed")), ctx.now)
         if d is not None and d < thr:
             continue
-        attrs = s.get("attributes") or {}
-        tag = " — restored (integration not loaded)" if attrs.get("restored") else ""
+        tag = " — its integration no longer provides it (or isn't loaded)" if restored else ""
         out["unavail"].append(item(eid, f"`{eid}` — unavailable for {fmt_age(d) if d is not None else 'an unknown time'}{tag}",
                                    group=meta.get("platform", "yaml/other"), link=eid))
     return out, stats
@@ -932,6 +1057,8 @@ def check_devices(ctx):
     for eid, e in sorted(ctx.entries.items()):
         title = f"{e.get('title') or e.get('domain')} ({e.get('domain')})"
         link = f"/config/integrations/integration/{e.get('domain')}" if e.get("domain") else None
+        if e.get("source") == "ignore":     # an ignored discovery: deleting it would bring it back
+            continue
         if ctx._match("config_entries", e.get("title"), e.get("domain")):
             continue
         if e.get("disabled_by"):
@@ -960,26 +1087,38 @@ def check_devices(ctx):
     return ce, dev, noarea, ceoff
 
 
-def check_recorder(ctx, r, used=frozenset()):
-    noisy, stale, info = [], [], {}
-    a = ctx.args
-    if a.no_db:
-        return noisy, stale, {"skipped": "--no-db"}
+def recorder_path(ctx, r):
+    """(path, None) of the recorder's SQLite file, or (None, reason) when it can't be analysed."""
+    if ctx.args.no_db:
+        return None, "--no-db"
     url = r.db_url
     if url and not url.startswith("sqlite"):
-        return noisy, stale, {"skipped": "recorder uses an external DB"}
+        return None, "recorder uses an external DB"
     path = ctx.config / "home-assistant_v2.db"
     if url.startswith("sqlite:///"):
         path = Path(url[len("sqlite:///"):])
         if not path.is_absolute():
             path = ctx.config / path
-    if not path.exists():
-        return noisy, stale, {"skipped": "database file not found"}
+    return (path, None) if path.exists() else (None, "database file not found")
+
+
+def open_recorder(ctx, path):
+    """Read-only connection whose queries are aborted after the configured timeout."""
+    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
+    t0 = time.time()
+    con.set_progress_handler(lambda: 1 if time.time() - t0 > ctx.args.db_timeout else 0, 100000)
+    return con
+
+
+def check_recorder(ctx, r, used=frozenset()):
+    noisy, stale, info = [], [], {}
+    a = ctx.args
+    path, skipped = recorder_path(ctx, r)
+    if skipped:
+        return noisy, stale, {"skipped": skipped}
     info["size_mb"] = round(path.stat().st_size / 1048576, 1)
     try:
-        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
-        t0 = time.time()
-        con.set_progress_handler(lambda: 1 if time.time() - t0 > a.db_timeout else 0, 100000)
+        con = open_recorder(ctx, path)
         cols = {row[1] for row in con.execute("PRAGMA table_info(states)")}
         ts_col = "last_updated_ts" if "last_updated_ts" in cols else "last_updated"
         has_meta = bool(list(con.execute(
@@ -1062,6 +1201,11 @@ def _old_syntax(kind, doc):
     if "use_blueprint" in doc:
         return issues                       # the blueprint author owns that syntax
 
+    def count_platform(trig):
+        for t in trig if isinstance(trig, list) else [trig]:
+            if isinstance(t, dict) and "platform" in t and "trigger" not in t:
+                issues["`platform:` → `trigger:`"] += 1
+
     def walk(obj, depth=0):
         if depth > MAX_DEPTH:
             return
@@ -1069,6 +1213,8 @@ def _old_syntax(kind, doc):
             if isinstance(obj.get("service"), str) and "action" not in obj:
                 issues["`service:` → `action:`"] += 1
             for k, v in obj.items():
+                if k == "wait_for_trigger":
+                    count_platform(v)
                 if k not in _DATA_KEYS:
                     walk(v, depth + 1)
         elif isinstance(obj, list):
@@ -1079,10 +1225,7 @@ def _old_syntax(kind, doc):
         for k in ("trigger", "condition", "action"):
             if k in doc and f"{k}s" not in doc:
                 issues[f"`{k}:` → `{k}s:`"] += 1
-        trig = doc.get("triggers", doc.get("trigger"))
-        for t in trig if isinstance(trig, list) else [trig]:
-            if isinstance(t, dict) and "platform" in t and "trigger" not in t:
-                issues["`platform:` → `trigger:`"] += 1
+        count_platform(doc.get("triggers", doc.get("trigger")))
         walk(doc.get("actions", doc.get("action")))
     else:
         walk(doc.get("sequence"))
@@ -1090,8 +1233,8 @@ def _old_syntax(kind, doc):
 
 
 def check_deprecated(ctx, r):
-    out = []
-    for kind, name, doc, key in r.auto_docs:
+    out, seen = [], Counter()
+    for kind, name, doc, key, rel in r.auto_docs:
         if kind == "automation" and ctx._match("entities", f"automation.{slugify_name(name)}"):
             continue
         if kind == "script" and ctx.ig_entity(f"script.{key}"):
@@ -1100,9 +1243,13 @@ def check_deprecated(ctx, r):
         if not issues:
             continue
         what = ", ".join(f"{k}" + (f" ×{n}" if n > 1 else "") for k, n in sorted(issues.items()))
-        link = (f"/config/automation/edit/{key}" if kind == "automation" and key
-                else f"/config/script/edit/{key}" if kind == "script" else None)
-        out.append(item(f"{kind}:{key or name}", f"**{name}** — {what}", group=kind, link=link))
+        editable = rel == f"{kind}s.yaml"           # HA's editor only handles these two files
+        link = f"/config/{kind}/edit/{key}" if editable and key else None
+        fid = f"{kind}:{key or name}"
+        seen[fid] += 1
+        if seen[fid] > 1:                            # same alias and no id: keep finding ids unique
+            fid += f"#{seen[fid]}"
+        out.append(item(fid, f"**{name}** — {what}" + ("" if editable else f" · in `{rel}`"), group=kind, link=link))
     return out
 
 
@@ -1178,7 +1325,7 @@ def make_options(options=None):
     )
 
 
-def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=None):
+def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=None, memory=None):
     """Run every check. Blocking — call it from an executor inside Home Assistant.
 
     config_dir    path of the HA config directory
@@ -1189,12 +1336,16 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=
     ignored       finding ids ("<section>|<id>") the user chose to ignore; they move to the
                   "Ignored by you" section and stop counting. The ignore file's `findings:`
                   glob patterns do the same.
+    memory        dict the caller keeps between runs; UPDATED IN PLACE. Holds since when each
+                  entity is unavailable (HA forgets it on restart) and which sections the last
+                  run had, so that a newly added check doesn't flag everything as new.
 
     Returns (report, ids). `report` is JSON-serialisable; `ids` is the list of
     finding identifiers to pass as previous_ids next time.
     """
     opts = make_options(options)
-    ctx = Ctx(config_dir, opts, states)
+    memory = {} if memory is None else memory
+    ctx = Ctx(config_dir, opts, states, memory.get("unavailable"))
     if not ctx.storage.is_dir():
         raise FileNotFoundError(f"No .storage directory in {ctx.config}")
 
@@ -1210,6 +1361,7 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=
             ctx.errors.append((f"check: {name}", f"{type(ex).__name__}: {str(ex)[:100]}"))
             return default
 
+    ctx.gone_since = guard("unavailable history", lambda: unavailable_since(ctx, r), {})
     found = dict(guard("hacs", lambda: check_hacs(ctx, r), {}))
     found["bp"] = guard("blueprints", lambda: check_blueprints(ctx, r), [])
     ent, stats = guard("entities", lambda: check_entities(ctx, r, used),
@@ -1229,6 +1381,11 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=
     # the "new" diff covers ignored findings too, so un-ignoring one later doesn't flag it as new
     cur = {f"{k}|{i['id']}" for k, _, c, _ in SECTIONS if c for i in found.get(k, [])}
     new_ids = cur if previous_ids is None else cur - set(previous_ids)
+    known_sections = memory.get("sections")
+    if previous_ids is not None and known_sections:
+        new_ids = {f for f in new_ids if f.partition("|")[0] in known_sections}
+    memory["sections"] = [k for k, _, c, _ in SECTIONS if c]
+    memory["unavailable"] = {eid: t.isoformat() for eid, t in sorted(ctx.gone_since.items()) if t}
 
     exact = set(ignored or [])
     pats = ctx.ignore.get("findings")

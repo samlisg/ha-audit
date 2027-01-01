@@ -64,17 +64,18 @@ def main() -> int:
         except Exception as ex:  # noqa: BLE001
             print(f"[warn] live states failed ({ex}); using restore_state", file=sys.stderr)
 
-    prev = None
+    prev, memory = None, {}
     if a.state_file and Path(a.state_file).exists():
-        prev = json.loads(Path(a.state_file).read_text(encoding="utf-8")).get("ids")
+        saved = json.loads(Path(a.state_file).read_text(encoding="utf-8"))
+        prev, memory = saved.get("ids"), saved.get("memory") or {}
 
     report, ids = engine.run_audit(a.config, {
         "stale_days": a.stale_days, "unavail_days": a.unavail_days,
         "analyze_db": not a.no_db, "db_timeout": a.db_timeout,
-        "include_diagnostic": a.include_diagnostic}, states, prev)
+        "include_diagnostic": a.include_diagnostic}, states, prev, memory=memory)
 
     if a.state_file:
-        Path(a.state_file).write_text(json.dumps({"ids": ids}), encoding="utf-8")
+        Path(a.state_file).write_text(json.dumps({"ids": ids, "memory": memory}), encoding="utf-8")
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     md = engine.render_markdown(report)

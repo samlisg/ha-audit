@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import logging
 from datetime import datetime, timedelta
@@ -64,6 +65,7 @@ class AuditRuntime:
         self.report: dict[str, Any] | None = None
         self.ids: list[str] = []
         self.ignored: list[str] = []         # finding ids the user hid with the panel's 🙈 button
+        self.memory: dict[str, Any] = {}     # what the engine carries between runs (see run_audit)
         self.panel_path: str | None = None   # only set when WE registered the panel
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._lock = asyncio.Lock()
@@ -82,6 +84,9 @@ class AuditRuntime:
             self.report = data.get("report")
             self.ids = data.get("ids") or []
             self.ignored = [i for i in (data.get("ignored") or []) if isinstance(i, str)]
+            self.memory = data.get("memory") or {}
+            if not self.memory and self.report:        # saved by a version before 0.2.2
+                self.memory = {"sections": list(self.report.get("summary", {}).get("counts", {}))}
 
     def last_run(self) -> datetime | None:
         if not self.report:
@@ -124,14 +129,16 @@ class AuditRuntime:
                 "analyze_db": opts[CONF_ANALYZE_DB],
             }
             states = self._snapshot_states()
+            memory = copy.deepcopy(self.memory)        # updated by the engine; kept only on success
+            previous = self.ids if self.report else None
             try:
                 report, ids = await self.hass.async_add_executor_job(
                     partial(engine.run_audit, self.hass.config.config_dir,
-                            engine_opts, states, self.ids or None, list(self.ignored)))
+                            engine_opts, states, previous, list(self.ignored), memory))
             except Exception as err:  # noqa: BLE001
                 _LOGGER.exception("HA Audit failed")
                 raise HomeAssistantError(f"HA Audit failed: {err}") from err
-            self.report, self.ids = report, ids
+            self.report, self.ids, self.memory = report, ids, memory
             await self._async_save()
             summary = report["summary"]
             async_dispatcher_send(self.hass, SIGNAL_UPDATED)
@@ -148,7 +155,8 @@ class AuditRuntime:
             return report
 
     async def _async_save(self) -> None:
-        await self._store.async_save({"report": self.report, "ids": self.ids, "ignored": self.ignored})
+        await self._store.async_save({"report": self.report, "ids": self.ids,
+                                      "ignored": self.ignored, "memory": self.memory})
 
     async def async_set_ignored(self, finding: str, ignore: bool) -> dict[str, Any] | None:
         """Hide / un-hide one finding. Only HA Audit's own storage changes — never your config."""
@@ -198,16 +206,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaAuditConfigEntry) -> b
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 
-    def _launch() -> None:
+    @callback      # required: HA runs plain functions/lambdas in a worker thread, where no task can start
+    def _tick(_now: datetime) -> None:
         if runtime.is_due() and not runtime.running:
             entry.async_create_background_task(hass, _safe_run(runtime), "ha_audit_scheduled")
 
-    @callback
-    def _tick(_now: datetime) -> None:
-        _launch()
-
     async def _started(_hass: HomeAssistant) -> None:
-        entry.async_on_unload(async_call_later(hass, STARTUP_DELAY_SECONDS, lambda _n: _launch()))
+        entry.async_on_unload(async_call_later(hass, STARTUP_DELAY_SECONDS, _tick))
 
     entry.async_on_unload(async_at_started(hass, _started))
     entry.async_on_unload(

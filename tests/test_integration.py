@@ -261,3 +261,41 @@ async def test_websocket_ignore_hides_persists_and_restores(hass, hass_ws_client
     await user.send_json({"id": 1, "type": "ha_audit/ignore", "finding": "fe|x/unused-card"})
     res = await user.receive_json()
     assert not res["success"] and res["error"]["code"] == "unauthorized"
+
+
+async def test_overdue_audit_runs_shortly_after_startup(hass, tmp_path, caplog):
+    """Regression: the delayed start ran in a worker thread and died with 'not the running loop'."""
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    build(tmp_path)
+    hass.config.config_dir = str(tmp_path)
+    events = async_capture_events(hass, "ha_audit_completed")
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={"interval_days": 7, "analyze_db": False})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not events                                            # startup itself stays fast
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=121))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert "not the running loop" not in caplog.text
+    assert len(events) == 1 and entry.runtime_data.report
+
+
+async def test_memory_persists_and_upgrades_from_older_storage(hass, hass_storage, tmp_path):
+    build(tmp_path)
+    hass.config.config_dir = str(tmp_path)
+    hass_storage["ha_audit"] = {"version": 1, "minor_version": 1, "key": "ha_audit", "data": {     # as saved by 0.2.1
+        "report": {"generated": datetime.now(timezone.utc).isoformat(), "sections": [],
+                   "summary": {"total": 0, "new": 0, "counts": {"ent": 0}}},
+        "ids": [], "ignored": []}}
+    hass.states.async_set("sensor.dead_unavail", "unavailable")
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={"interval_days": 0, "analyze_db": False})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.services.async_call(DOMAIN, "run", blocking=True)
+    counts = {s["key"]: s["new"] for s in entry.runtime_data.report["sections"]}
+    assert counts["ent"] > 0 and counts["ghost"] == 0          # only sections 0.2.1 knew can have news
+    saved = hass_storage["ha_audit"]["data"]["memory"]
+    assert "sensor.dead_unavail" in saved["unavailable"] and "ghost" in saved["sections"]

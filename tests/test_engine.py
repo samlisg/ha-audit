@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -383,3 +384,158 @@ def test_set_ignored_restores_hidden_section_in_order(cfg):
     report["sections"] = [s for s in report["sections"] if s["key"] != "fe"]   # as if it had been empty
     assert engine.set_ignored(report, "fe|x/unused-card", False)
     assert report["sections"][0]["key"] == "fe" and ids(report, "fe") == {"x/unused-card"}
+
+
+# ── 0.2.2 ────────────────────────────────────────────────────────────────────
+
+def _ago(**kw):
+    return (datetime.now(timezone.utc) - timedelta(**kw)).isoformat()
+
+
+def _after_restart(**attrs):
+    """Live states one hour after a restart: HA reset every last_changed."""
+    return [{"entity_id": "sun.sun", "state": "up", "attributes": {}, "last_changed": _ago(hours=1)},
+            {"entity_id": "sensor.dead_unavail", "state": "unavailable", "attributes": attrs,
+             "last_changed": _ago(minutes=58)}]
+
+
+def _recorder(root, rows):
+    """rows: (entity_id, state, days ago)"""
+    import sqlite3
+    db = root / "home-assistant_v2.db"
+    db.unlink(missing_ok=True)
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE states_meta(metadata_id INTEGER PRIMARY KEY, entity_id TEXT)")
+    c.execute("CREATE TABLE states(state_id INTEGER PRIMARY KEY, metadata_id INTEGER, state TEXT, last_updated_ts REAL)")
+    names = sorted({r[0] for r in rows})
+    c.executemany("INSERT INTO states_meta VALUES(?,?)", list(enumerate(names)))
+    now = datetime.now(timezone.utc).timestamp()
+    c.executemany("INSERT INTO states(metadata_id,state,last_updated_ts) VALUES(?,?,?)",
+                  [(names.index(e), st, now - d * 86400) for e, st, d in rows])
+    c.commit()
+    c.close()
+
+
+def test_unavailable_survives_restart_via_recorder(cfg):
+    _recorder(cfg, [("sensor.dead_unavail", "21", 9), ("sensor.dead_unavail", "unavailable", 8),
+                    ("sensor.dead_unavail", "unavailable", 0.04)])
+    r, _ = engine.run_audit(cfg, states=_after_restart())
+    sec = section(r, "unavail")
+    assert [i["id"] for i in sec["items"]] == ["sensor.dead_unavail"]
+    assert "unavailable for 8d" in sec["items"][0]["text"]
+
+
+def test_recently_lost_entity_with_old_last_value_is_not_flagged(cfg):
+    """A sensor that sat unchanged for weeks and dropped out an hour ago is not 'unavailable for weeks'."""
+    _recorder(cfg, [("sensor.dead_unavail", "21", 30), ("sensor.dead_unavail", "unavailable", 0.04)])
+    r, _ = engine.run_audit(cfg, states=_after_restart())
+    assert ids(r, "unavail") == set()
+
+
+def test_unavailable_survives_restart_via_memory_without_db(cfg):
+    memory = {}
+    opts = {"analyze_db": False}
+    r, _ = engine.run_audit(cfg, opts, states=_after_restart(), memory=memory)
+    assert ids(r, "unavail") == set() and "sensor.dead_unavail" in memory["unavailable"]
+    memory["unavailable"]["sensor.dead_unavail"] = _ago(days=5)           # first seen five days ago
+    r, _ = engine.run_audit(cfg, opts, states=_after_restart(), memory=memory)
+    assert ids(r, "unavail") == {"sensor.dead_unavail"}
+    json.dumps(memory)
+
+    # it came back and dropped out again long after startup → the old memory no longer counts
+    states = _after_restart()
+    states[0]["last_changed"] = _ago(days=4)
+    states[1]["last_changed"] = _ago(hours=1)
+    r, _ = engine.run_audit(cfg, opts, states=states, memory=memory)
+    assert ids(r, "unavail") == set()
+    # available again → forgotten
+    states[1]["state"] = "5"
+    engine.run_audit(cfg, opts, states=states, memory=memory)
+    assert memory["unavailable"] == {}
+
+
+def test_leftover_update_entity_is_reported_but_a_normal_one_is_not(cfg):
+    states = [{"entity_id": e, "state": "unavailable", "attributes": a, "last_changed": _ago(days=9)}
+              for e, a in (("update.gone", {"restored": True}), ("update.offline", {}))]
+    r, _ = engine.run_audit(cfg, {"analyze_db": False}, states=states)
+    assert ids(r, "unavail") == {"update.gone"}
+
+
+def _edit_storage(cfg, name, fn):
+    p = cfg / ".storage" / name
+    data = json.loads(p.read_text(encoding="utf-8"))
+    fn(data["data"])
+    p.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_ignored_discovery_is_not_an_empty_config_entry(cfg):
+    _edit_storage(cfg, "core.config_entries", lambda d: d["entries"].append(
+        {"entry_id": "ig", "domain": "led_ble", "title": "Triones", "source": "ignore"}))
+    r, _ = engine.run_audit(cfg)
+    assert ids(r, "ce") == {"e2"} and "ig" not in ids(r, "ceoff")
+
+
+def test_disabled_orphans_are_info_only(cfg):
+    _edit_storage(cfg, "core.entity_registry", lambda d: d["entities"].append(
+        {"entity_id": "sensor.off_by_default", "id": "u99", "platform": "goodint", "config_entry_id": "e1",
+         "disabled_by": "integration"}))
+    r, _ = engine.run_audit(cfg)
+    assert "sensor.off_by_default" not in ids(r, "ent")
+    sec = section(r, "entoff")
+    assert "sensor.off_by_default" in ids(r, "entoff") and not sec["counts"]
+    assert "entoff" not in r["summary"]["counts"]
+
+
+@pytest.mark.parametrize("path,text", [
+    ("pyscript/apps/x.py", "state.get('sensor.temp_b')"),
+    ("python_scripts/x.py", "hass.states.get('sensor.temp_b')"),
+    ("custom_templates/t.jinja", "{% macro m() %}{{ states('sensor.temp_b') }}{% endmacro %}"),
+    ("custom_templates/u.jinja", "{{ states.sensor.temp_b.state }}"),
+])
+def test_entities_used_in_code_are_not_orphans(cfg, path, text):
+    assert "sensor.temp_b" in ids(engine.run_audit(cfg)[0], "ent")
+    (cfg / path).parent.mkdir(parents=True, exist_ok=True)
+    (cfg / path).write_text(text + "\nservice.call('notify.phone')", encoding="utf-8")
+    r, _ = engine.run_audit(cfg)
+    assert "sensor.temp_b" not in ids(r, "ent")
+    assert "notify.phone" not in ids(r, "ghost")
+
+
+def test_automations_and_scripts_in_packages(cfg):
+    (cfg / "packages").mkdir()
+    (cfg / "packages" / "p.yaml").write_text("""
+automation porch:
+  - alias: Pkg old
+    trigger: {platform: sun, event: sunset}
+    action: [{service: script.pkg_script}]
+script:
+  pkg_script:
+    sequence:
+      - wait_for_trigger: [{platform: state, entity_id: light.kitchen}]
+""", encoding="utf-8")
+    r, _ = engine.run_audit(cfg)
+    dep = {i["id"]: i for i in section(r, "dep")["items"]}
+    assert "in `packages/p.yaml`" in dep["automation:Pkg old"]["text"]
+    assert dep["automation:Pkg old"]["link"] is None                # HA's editor can't open it
+    assert "`platform:` → `trigger:`" in dep["script:pkg_script"]["text"]      # wait_for_trigger
+    assert "script.pkg_script" not in ids(r, "ghost")               # defined in the package
+
+
+def test_finding_ids_are_unique(cfg):
+    (cfg / "automations.yaml").write_text(
+        "- {alias: Same, trigger: [], action: []}\n- {alias: Same, trigger: [], action: []}\n", encoding="utf-8")
+    r, _ = engine.run_audit(cfg)
+    for s in r["sections"]:
+        found = [i["id"] for i in s["items"]]
+        assert len(found) == len(set(found)), s["key"]
+
+
+def test_newly_added_check_is_not_flagged_new(cfg):
+    memory = {}
+    _, prev = engine.run_audit(cfg, memory=memory)
+    prev = [p for p in prev if not p.startswith(("nav|", "ent|sensor.temp_b_2"))]
+    memory["sections"].remove("nav")                                # the last run had no such check
+    r, _ = engine.run_audit(cfg, previous_ids=prev, memory=memory)
+    assert section(r, "nav")["new"] == 0 and section(r, "nav")["total"] == 2
+    assert section(r, "ent")["new"] == 1                            # real news still shows
+    assert "nav" in memory["sections"]
