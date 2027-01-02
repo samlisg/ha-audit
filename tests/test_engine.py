@@ -539,3 +539,101 @@ def test_newly_added_check_is_not_flagged_new(cfg):
     assert section(r, "nav")["new"] == 0 and section(r, "nav")["total"] == 2
     assert section(r, "ent")["new"] == 1                            # real news still shows
     assert "nav" in memory["sections"]
+
+
+# ── 0.2.3 ────────────────────────────────────────────────────────────────────
+
+def _package(cfg, text):
+    (cfg / "packages").mkdir(exist_ok=True)
+    (cfg / "packages" / "p.yaml").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("tpl", [
+    "{{ states('sensor.temp_' ~ room) }}",
+    "{{ states('sensor.temp' + n) }}",
+    "{{ states('sensor.temp_%s' % room) }}",
+    "{{ states('sensor.temp_{}'.format(room)) }}",
+])
+def test_id_built_in_a_template_is_not_missing_and_counts_as_use(cfg, tpl):
+    assert "sensor.temp_b" in ids(engine.run_audit(cfg)[0], "ent")
+    _package(cfg, f'script:\n  s:\n    sequence:\n      - variables: {{x: "{tpl}"}}\n')
+    r, _ = engine.run_audit(cfg)
+    assert not {i for i in ids(r, "ghost") if i.startswith("sensor.temp")}
+    assert "sensor.temp_b" not in ids(r, "ent")
+
+
+def test_id_built_from_an_unknown_prefix_is_still_reported(cfg):
+    _package(cfg, """
+script:
+  s:
+    sequence:
+      - variables: {x: "{{ states('sensor.nowhere_' ~ room) }}"}
+""")
+    r, _ = engine.run_audit(cfg)
+    it = next(i for i in section(r, "ghost")["items"] if i["id"] == "sensor.nowhere_")
+    assert "no entity starts with this" in it["text"]
+
+
+def test_prefix_does_not_hide_a_missing_entity_used_elsewhere(cfg):
+    _package(cfg, """
+script:
+  a:
+    sequence:
+      - variables: {x: "{{ states('sensor.temp' ~ n) }}"}
+  b:
+    sequence:
+      - {action: homeassistant.update_entity, target: {entity_id: sensor.temp}}
+""")
+    (cfg / "scripts.yaml").write_text("""
+c:
+  alias: Direct
+  sequence:
+    - {action: homeassistant.update_entity, target: {entity_id: sensor.temp}}
+""", encoding="utf-8")
+    r, _ = engine.run_audit(cfg)
+    it = next(i for i in section(r, "ghost")["items"] if i["id"] == "sensor.temp")
+    assert "Direct" in it["text"]
+
+
+def test_recorder_exclude_glob_is_not_a_use(cfg):
+    _package(cfg, "recorder:\n  exclude:\n    entity_globs: ['sensor.temp_*']\n")
+    assert "sensor.temp_b" in ids(engine.run_audit(cfg)[0], "ent")
+
+
+def test_scene_created_by_an_action_exists(cfg):
+    _package(cfg, """
+script:
+  s:
+    sequence:
+      - action: scene.create
+        data: {scene_id: before_snapshot, snapshot_entities: [light.kitchen]}
+      - {action: scene.turn_on, target: {entity_id: scene.before_snapshot}}
+      - {action: scene.turn_on, target: {entity_id: scene.never_created}}
+""")
+    found = ids(engine.run_audit(cfg)[0], "ghost")
+    assert "scene.before_snapshot" not in found and "scene.never_created" in found
+
+
+def test_state_that_loads_late_after_a_restart_is_not_missing(cfg):
+    _package(cfg, """
+script:
+  s:
+    sequence:
+      - {action: homeassistant.update_entity, target: {entity_id: sensor.pushed}}
+""")
+
+    def live(up, *eids):
+        return [{"entity_id": e, "state": "1", "attributes": {}, "last_changed": _ago(minutes=up)}
+                for e in ("sun.sun", *eids)]
+
+    memory = {}
+    r, prev = engine.run_audit(cfg, states=live(300, "sensor.pushed"), memory=memory)
+    assert "sensor.pushed" not in ids(r, "ghost") and "sensor.pushed" in memory["state_only"]
+    for _ in range(2):                                   # two audits soon after a restart
+        r, _ids = engine.run_audit(cfg, states=live(2), previous_ids=prev, memory=memory)
+        assert "sensor.pushed" not in ids(r, "ghost")
+    json.dumps(memory)
+    r, _ids = engine.run_audit(cfg, states=live(45), previous_ids=prev, memory=memory)   # it never came back
+    assert "sensor.pushed" in ids(r, "ghost") and "sensor.pushed" not in memory["state_only"]
+    # never seen before → reported even right after a restart
+    assert "sensor.pushed" in ids(engine.run_audit(cfg, states=live(2), memory={})[0], "ghost")

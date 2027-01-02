@@ -36,7 +36,7 @@ from types import SimpleNamespace
 
 import yaml
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 
 _LOGGER = logging.getLogger(__name__)
 MAX_DEPTH = 80          # guards against cyclic YAML aliases / absurdly nested JSON
@@ -104,6 +104,12 @@ FULL_ENTITY_RE = re.compile(r"^([a-z_]+)\.([a-z0-9_]+)$")
 UUID_RE = re.compile(r"\b[0-9a-f]{32}\b")
 TPL_QUOTED_RE = re.compile(r"""['"]([a-z_]+\.[a-z0-9_]+)['"]""")
 TPL_STATES_RE = re.compile(r"\bstates\.([a-z_]+)\.([a-z0-9_]+)")
+# The first part of an id that is completed at run time: 'sensor.x_' ~ n, sensor.x_{{ n }}, f"sensor.x_{n}",
+# 'sensor.x_%s', 'sensor.x' + n. (Globs such as sensor.x_* are left out: recorder excludes use them.)
+PREFIX_RES = (re.compile(r"""\b([a-z_]+\.[a-z0-9_]*_)(?=['"{%$])"""),
+              re.compile(r"""['"]([a-z_]+\.[a-z0-9_]+)['"]\s*[~+]"""))
+# Actions that create an entity while they run → (domain, field holding its object id)
+CREATING_ACTIONS = {"scene.create": ("scene", "scene_id"), "group.set": ("group", "object_id")}
 JS_DEFINE_RE = re.compile(
     r"""customElements\.define\(\s*["']([a-z][a-z0-9]*(?:-[a-z0-9]+)+)["']""")
 JS_CARDS_RE = re.compile(
@@ -191,6 +197,7 @@ class Ctx:
         self.args = opts                  # option namespace (see make_options)
         self.unavail_memory = as_dict(unavail_memory)   # entity_id → iso time first seen unavailable
         self.gone_since = {}              # entity_id → datetime, see unavailable_since()
+        self.late_states = set()
         self._states_in = states          # live states list (from HA) or None
         self.config = Path(config_dir)
         self.storage = self.config / ".storage"
@@ -309,6 +316,8 @@ class Refs:
     def __init__(self):
         self.loose = defaultdict(set)         # every entity-id-looking string
         self.strict = defaultdict(set)        # ids in entity_id/entity/... keys & templates
+        self.prefixes = defaultdict(set)      # first part of ids built at run time ('sensor.x_' ~ n)
+        self.created = set()                  # entities made by an action (scene.create, group.set)
         self.custom_types = defaultdict(set)  # custom:xxx card/element types
         self.keys = set()                     # all dict keys (card_mod, kiosk_mode, ...)
         self.uuids = set()
@@ -352,11 +361,31 @@ def _area_collect(refs, key, v):
                 target.add(i)
 
 
+def _prefix_collect(refs, label, s, kd):
+    for rx in PREFIX_RES:
+        for m in rx.finditer(s):
+            if m.group(1).split(".", 1)[0] in kd:
+                refs.prefixes[m.group(1)].add(label)
+
+
+def _created_collect(refs, d):
+    act = d.get("action") or d.get("service")
+    if not isinstance(act, str) or act.strip() not in CREATING_ACTIONS:
+        return
+    dom, field = CREATING_ACTIONS[act.strip()]
+    obj = as_dict(d.get("data")).get(field)
+    if isinstance(obj, str):
+        obj = re.split(r"\{[{%]", obj)[0].strip()      # templated id → its fixed first part
+        if obj:
+            refs.created.add(f"{dom}.{obj}")
+
+
 def scan_doc(label, obj, refs, kd, parent=None, _depth=0):
     """Walk any nested YAML/JSON structure and collect every kind of reference."""
     if _depth > MAX_DEPTH:
         return
     if isinstance(obj, dict):
+        _created_collect(refs, obj)
         for k, v in obj.items():
             k = str(k)
             refs.keys.add(k)
@@ -390,6 +419,7 @@ def scan_doc(label, obj, refs, kd, parent=None, _depth=0):
         for m in ENTITY_RE.finditer(s):
             if m.group(1) in kd:
                 refs.loose[m.group(0)].add(label)
+        _prefix_collect(refs, label, s, kd)
         for m in UUID_RE.finditer(s):
             refs.uuids.add(m.group(0))
         if "{{" in s or "{%" in s:
@@ -484,6 +514,7 @@ def scan_code_files(ctx, refs, kd):
             for m in ENTITY_RE.finditer(text):
                 if m.group(1) in kd:
                     refs.loose[m.group(0)].add(label)
+            _prefix_collect(refs, label, text, kd)
             for m in TPL_STATES_RE.finditer(text):
                 if m.group(1) in kd:
                     refs.loose[f"{m.group(1)}.{m.group(2)}"].add(label)
@@ -611,6 +642,10 @@ def _view_keys(config):
 def compute_used(ctx: Ctx, r: Refs):
     """All entity ids that are referenced somewhere (directly, by UUID, area, label, device)."""
     used = set(r.loose)
+    # very short prefixes ('sensor.a' ~ n) say too little to call everything they match "used"
+    prefixes = tuple(p for p in r.prefixes if len(p.split(".", 1)[1].rstrip("_")) >= 3)
+    if prefixes:
+        used.update(eid for eid in set(ctx.entities) | r.yaml_defined if eid.startswith(prefixes))
     device_ids = set()
     for u in r.uuids:
         if u in ctx.entity_by_uuid:
@@ -868,6 +903,26 @@ def check_blueprints(ctx, r):
 RESTART_WINDOW = timedelta(minutes=30)
 
 
+def boot_time(ctx):
+    """About when Home Assistant started (the oldest live state), or None."""
+    return min((t for t in (parse_ts(s.get("last_changed")) for s in ctx.states.values()) if t), default=None)
+
+
+def late_states(ctx, memory):
+    """Entities without a registry entry that exist but may not have reported since the restart.
+
+    Apps and scripts that push their states show up only some time after startup. Soon after a
+    restart, those an earlier audit saw still count as existing. Updates memory["state_only"]."""
+    if not ctx.live:
+        return set()
+    now_there = set(ctx.states) - set(ctx.entities)
+    boot, late = boot_time(ctx), set()
+    if boot and ctx.now - boot <= RESTART_WINDOW:
+        late = set(memory.get("state_only") or []) - set(ctx.states) - set(ctx.entities)
+    memory["state_only"] = sorted(now_there | late)
+    return late
+
+
 def unavailable_since(ctx, r):
     """{entity_id: datetime | None} — since when each unavailable entity has really been gone.
 
@@ -875,7 +930,7 @@ def unavailable_since(ctx, r):
     and with what earlier audits remembered (ctx.unavail_memory)."""
     changed = {eid: parse_ts(s.get("last_changed")) for eid, s in ctx.states.items()}
     gone = [eid for eid, s in ctx.states.items() if s.get("state") == "unavailable"]
-    boot = min((t for t in changed.values() if t), default=None)
+    boot = boot_time(ctx)
     history = recorder_unavailable_since(ctx, r, gone)
     out = {}
     for eid in gone:
@@ -951,7 +1006,7 @@ def check_entities(ctx, r, used):
             out["help"].append(item(eid, f"`{eid}` — {src} helper, never referenced", link=eid))
 
     # references to missing / disabled entities
-    known = set(ctx.entities) | set(ctx.states) | r.yaml_defined | ALWAYS_KNOWN
+    known = set(ctx.entities) | set(ctx.states) | r.yaml_defined | r.created | ALWAYS_KNOWN | ctx.late_states
     for eid, srcs in sorted(r.strict.items()):
         dom, obj = eid.split(".", 1)
         if dom not in ctx.known_domains or obj in SERVICE_NAMES or ctx.ig_entity(eid):
@@ -960,7 +1015,14 @@ def check_entities(ctx, r, used):
         if eid in ctx.entities and ctx.entities[eid].get("disabled_by"):
             out["disref"].append(item(eid, f"`{eid}` is disabled — used in: {where}", link=eid))
         elif eid not in known and dom not in SOFT_DOMAINS:
-            out["ghost"].append(item(eid, f"`{eid}` — used in: {where}"))
+            built = r.prefixes.get(eid, set())      # places where it is only the start of a longer id
+            if built and any(k.startswith(eid) for k in known):
+                srcs = srcs - built
+                if not srcs:
+                    continue
+                where = short_list(srcs, 3)
+            what = f"`{eid}…` — no entity starts with this" if eid.endswith("_") else f"`{eid}`"
+            out["ghost"].append(item(eid, f"{what} — used in: {where}"))
 
     # registry leftovers
     for eid, e in sorted(ctx.entities.items()):
@@ -1337,8 +1399,9 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=
                   "Ignored by you" section and stop counting. The ignore file's `findings:`
                   glob patterns do the same.
     memory        dict the caller keeps between runs; UPDATED IN PLACE. Holds since when each
-                  entity is unavailable (HA forgets it on restart) and which sections the last
-                  run had, so that a newly added check doesn't flag everything as new.
+                  entity is unavailable (HA forgets it on restart), which entities have no registry
+                  entry (they may load late after a restart) and which sections the last run had,
+                  so that a newly added check doesn't flag everything as new.
 
     Returns (report, ids). `report` is JSON-serialisable; `ids` is the list of
     finding identifiers to pass as previous_ids next time.
@@ -1361,6 +1424,7 @@ def run_audit(config_dir, options=None, states=None, previous_ids=None, ignored=
             ctx.errors.append((f"check: {name}", f"{type(ex).__name__}: {str(ex)[:100]}"))
             return default
 
+    ctx.late_states = guard("startup", lambda: late_states(ctx, memory), set())
     ctx.gone_since = guard("unavailable history", lambda: unavailable_since(ctx, r), {})
     found = dict(guard("hacs", lambda: check_hacs(ctx, r), {}))
     found["bp"] = guard("blueprints", lambda: check_blueprints(ctx, r), [])

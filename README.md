@@ -160,8 +160,9 @@ The CLI refuses to write reports inside `<config>/www`.
 
 ## Limitations
 
-* An entity built dynamically in a template (`states('sensor.' ~ room)`) can't be traced,
-  so it may be listed as an orphan. Use the ignore file.
+* When a template builds an entity id (`states('sensor.temp_' ~ room)`), every entity starting with
+  `sensor.temp_` counts as used. With only a domain or a very short start (`'sensor.' ~ room`) it can't be
+  traced, so the entity may be listed as an orphan. Use the ignore file.
 * "Orphaned" means *not referenced by anything HA can see*. External consumers
   (Node-RED, AppDaemon, other apps via API) aren't visible — review before deleting.
 * Entities defined in YAML without `unique_id` are detected via live states.
